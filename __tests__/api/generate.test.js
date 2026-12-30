@@ -375,6 +375,8 @@ describe('/api/generate: model, fallback and cost', () => {
     const { body } = await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
     expect(modelCalls).toHaveLength(4)
     expect(body.scripts).toHaveLength(3)
+    // The response lists only the topics that were written.
+    expect(body.research.selected_topics.map(t => t.topic)).toEqual(['T-one', 'T-two', 'T-three'])
   })
 
   it('fails cleanly when research returns no topics', async () => {

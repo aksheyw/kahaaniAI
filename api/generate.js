@@ -393,7 +393,7 @@ Respond with this JSON structure:
         summary: research.research_summary,
         topics_analyzed: research.topics_analyzed,
         sources: ['Google News India', 'Google Trends India'],
-        selected_topics: research.selected_topics,
+        selected_topics: selectedTopics,
       },
       scripts,
       totals: {
@@ -429,7 +429,7 @@ async function callLLM(apiKey, prompt, maxTokens) {
       } catch (err) {
         // A timeout has used the whole budget. Do not start another attempt.
         if (err.name === 'AbortError') {
-          throw new Error('LLM call timed out after 75 seconds', { cause: err })
+          throw new Error(`LLM call timed out after ${LLM_CALL_TIMEOUT_MS / 1000} seconds`, { cause: err })
         }
         failures.push(`${model.id}: ${err.message}`)
       }

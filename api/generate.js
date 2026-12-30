@@ -11,6 +11,23 @@ const LLM_CALL_TIMEOUT_MS = 75000
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions'
 const MODEL = 'openai/gpt-4.1'
 
+// Limits on the caller's "topics to skip" list. It goes into the prompt, so an
+// unbounded list would let one request run up a large input bill.
+const MAX_EXCLUDED_TOPICS = 30
+const MAX_EXCLUDED_TOPIC_LENGTH = 200
+
+/**
+ * Keeps only short text entries, each on one line, from the caller's list.
+ */
+export function sanitiseExcludedTopics(list) {
+  if (!Array.isArray(list)) return []
+  return list
+    .filter(item => typeof item === 'string')
+    .map(item => item.replace(/\s+/g, ' ').trim().slice(0, MAX_EXCLUDED_TOPIC_LENGTH))
+    .filter(Boolean)
+    .slice(0, MAX_EXCLUDED_TOPICS)
+}
+
 // Pace used to turn a word count into audio minutes.
 // ponytail: one fixed pace for all three languages. Measure a real narration
 // per language if the minutes figure ever feeds a decision.
@@ -98,7 +115,7 @@ export default async function handler(req, res) {
   const rawLang = req.body?.language || 'en'
   const mode = VALID_MODES.includes(rawMode) ? rawMode : 'both'
   const language = VALID_LANGUAGES.includes(rawLang) ? rawLang : 'en'
-  const excludeTopics = Array.isArray(req.body?.exclude_topics) ? req.body.exclude_topics : []
+  const excludeTopics = sanitiseExcludedTopics(req.body?.exclude_topics)
 
   const API_KEY = process.env.KAHAANI_AI_OPENROUTER_API_KEY
   if (!API_KEY) return res.status(500).json({ error: 'Service not configured' })
@@ -152,7 +169,7 @@ export default async function handler(req, res) {
 
     // Build exclusion instruction if there are previously used topics
     const exclusionBlock = excludeTopics.length > 0
-      ? `\n\nPREVIOUSLY USED TOPICS (do NOT select any of these or closely related topics):\n${excludeTopics.slice(0, 30).map((t) => `- ${t}`).join('\n')}\n`
+      ? `\n\nPREVIOUSLY USED TOPICS (do NOT select any of these or closely related topics):\n${excludeTopics.map((t) => `- ${t}`).join('\n')}\n`
       : ''
 
     // ── Step 2: Research Agent — select 3 topics ──

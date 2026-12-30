@@ -18,6 +18,8 @@ const AUTHOR_LINKS = {
 
 function friendlyError(raw) {
   if (!raw) return 'Something went wrong. Please try again.'
+  if (raw.includes('429'))
+    return 'You have generated several times in a few minutes. Please wait about 10 minutes and try again.'
   if (raw.includes('500') || raw.includes('Internal'))
     return 'Our AI is taking a moment. Please try again.'
   if (raw.includes('timeout') || raw.includes('abort'))

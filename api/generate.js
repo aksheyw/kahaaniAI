@@ -11,6 +11,77 @@ const LLM_CALL_TIMEOUT_MS = 75000
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions'
 const MODEL = 'openai/gpt-4.1'
 
+// Limits on the caller's "topics to skip" list. It goes into the prompt, so an
+// unbounded list would let one request run up a large input bill.
+const MAX_EXCLUDED_TOPICS = 30
+const MAX_EXCLUDED_TOPIC_LENGTH = 200
+
+/**
+ * Keeps only short text entries, each on one line, from the caller's list.
+ */
+export function sanitiseExcludedTopics(list) {
+  if (!Array.isArray(list)) return []
+  return list
+    .filter(item => typeof item === 'string')
+    .map(item => item.replace(/\s+/g, ' ').trim().slice(0, MAX_EXCLUDED_TOPIC_LENGTH))
+    .filter(Boolean)
+    .slice(0, MAX_EXCLUDED_TOPICS)
+}
+
+// Pace used to turn a word count into audio minutes.
+// ponytail: one fixed pace for all three languages. Measure a real narration
+// per language if the minutes figure ever feeds a decision.
+const NARRATION_WORDS_PER_MINUTE = 150
+
+// The feeds carry the day's real news, including tragedies. The Research Agent
+// must not pick those, and the Writer Agent must not dramatise them.
+const TOPIC_SAFETY_RULES = `TOPICS YOU MUST NOT SELECT:
+- A death, killing, suicide, accident, disaster or attack, or the people affected by one
+- A crime, an arrest, a missing person, or a live police or court case
+- A private individual who is named or identifiable in the news
+Skip every headline that falls under these rules, even if it is the top story.
+If fewer than 3 safe headlines remain, choose evergreen Indian themes instead (culture, science, sport, business, history, food, travel).
+For "imagine" topics, the angle must use invented characters and invented events. A fictional story must never retell a real recent event that involved real people.`
+
+const WRITER_SAFETY_RULE = 'Never dramatise a real death, crime or accident, and never invent details about a real private individual. If a topic would need that, write about the wider theme instead.'
+
+const SCRIPT_TEXT_RULE = 'The "script" value must contain only the words to be read aloud. Put no labels in it (such as "Hook:" or "Closing line:"), no headings, no word count and no notes.'
+
+// Lines the model sometimes adds after the script, despite the rule above.
+const TRAILING_METADATA_LINE = /^\s*(word count|estimated audio minutes|audio minutes|hook)\s*:/i
+const CLOSING_LINE_LABEL = /^\s*closing line\s*:\s*/i
+
+/**
+ * Returns only the words to be read aloud: drops metadata lines left at the
+ * end of the script and removes a "Closing line:" label, keeping its sentence.
+ */
+export function cleanScript(text) {
+  const lines = String(text ?? '').split('\n')
+  const isNoise = line => line.trim() === '' || TRAILING_METADATA_LINE.test(line)
+  const lastSpokenLine = lines.findLastIndex(line => !isNoise(line))
+  return lines
+    .slice(0, lastSpokenLine + 1)
+    .map(line => line.replace(CLOSING_LINE_LABEL, ''))
+    .join('\n')
+    .trim()
+}
+
+function finaliseScript(entry) {
+  if (typeof entry?.script !== 'string') return { ...entry, ...measureScript('') }
+  const spokenText = cleanScript(entry.script)
+  return { ...entry, script: spokenText, ...measureScript(spokenText) }
+}
+
+/**
+ * Measures a script from its text. The model also reports a word count and a
+ * duration, but it overstates both, so the app counts for itself.
+ */
+export function measureScript(text) {
+  const words = String(text ?? '').trim().split(/\s+/).filter(Boolean).length
+  const minutes = Math.round((words / NARRATION_WORDS_PER_MINUTE) * 10) / 10
+  return { word_count: words, estimated_audio_minutes: minutes }
+}
+
 // Curated fallback topics for when RSS feeds return insufficient results
 const FALLBACK_TOPICS = [
   'Indian Space Research Organisation (ISRO) latest mission updates',
@@ -44,7 +115,7 @@ export default async function handler(req, res) {
   const rawLang = req.body?.language || 'en'
   const mode = VALID_MODES.includes(rawMode) ? rawMode : 'both'
   const language = VALID_LANGUAGES.includes(rawLang) ? rawLang : 'en'
-  const excludeTopics = Array.isArray(req.body?.exclude_topics) ? req.body.exclude_topics : []
+  const excludeTopics = sanitiseExcludedTopics(req.body?.exclude_topics)
 
   const API_KEY = process.env.KAHAANI_AI_OPENROUTER_API_KEY
   if (!API_KEY) return res.status(500).json({ error: 'Service not configured' })
@@ -98,7 +169,7 @@ export default async function handler(req, res) {
 
     // Build exclusion instruction if there are previously used topics
     const exclusionBlock = excludeTopics.length > 0
-      ? `\n\nPREVIOUSLY USED TOPICS (do NOT select any of these or closely related topics):\n${excludeTopics.slice(0, 30).map((t) => `- ${t}`).join('\n')}\n`
+      ? `\n\nPREVIOUSLY USED TOPICS (do NOT select any of these or closely related topics):\n${excludeTopics.map((t) => `- ${t}`).join('\n')}\n`
       : ''
 
     // ── Step 2: Research Agent — select 3 topics ──
@@ -113,6 +184,8 @@ ${newsStr}
 TRENDING SEARCHES (Google Trends India):
 ${trendsStr}
 ${exclusionBlock}
+${TOPIC_SAFETY_RULES}
+
 Select exactly 3 topics with highest audio content potential for Indian audiences. Consider cultural relevance, emotional resonance, and timeliness.
 
 Respond with this JSON structure:
@@ -149,6 +222,8 @@ Write ALL scripts in this language.
 TOPICS TO WRITE:
 ${topics}
 
+SAFETY RULE: ${WRITER_SAFETY_RULE}
+
 For each of the 3 topics, write an audio script following these rules:
 - 800-1200 words per script
 - First 30 words MUST hook the listener instantly (question, bold claim, vivid scene)
@@ -158,6 +233,8 @@ For each of the 3 topics, write an audio script following these rules:
 - For "imagine" scripts: Rich characters, emotional arcs, sensory details. Draw from Indian cultural context. End with a twist or emotional payoff.
 - End each script with a memorable closing line
 - Rate your confidence in each script honestly
+
+${SCRIPT_TEXT_RULE}
 
 Respond with this JSON structure:
 {"scripts":[{"topic":"Topic title","content_type":"inform or imagine","category":"category","title":"Creative compelling title","script":"Full script text...","word_count":950,"estimated_audio_minutes":7.5,"hook":"First 30 words","confidence_score":{"overall":82,"hook_strength":85,"narrative_flow":80,"emotional_engagement":78,"audio_readiness":84},"confidence_rationale":"Brief honest explanation of strengths and weaknesses"}]}`
@@ -179,7 +256,9 @@ Respond with this JSON structure:
     }
 
     // ── Step 4: Format response with cost analysis ──
-    const scripts = scriptData.scripts || []
+    // Keep only the spoken text, and replace the model's self-reported length
+    // with a real count of that text.
+    const scripts = (Array.isArray(scriptData.scripts) ? scriptData.scripts : []).map(finaliseScript)
     // Use actual prompt + response lengths for accurate cost tracking
     const inTokens = Math.ceil((researchPrompt.length + writerPrompt.length) / 4)
     const outTokens = Math.ceil(((researchResp.length || 500) + writerResp.length) / 4)
@@ -289,7 +368,7 @@ async function callLLM(apiKey, prompt, temperature, maxTokens, jsonMode = false)
   } catch (err) {
     clearTimeout(timeout)
     if (err.name === 'AbortError') {
-      throw new Error('LLM call timed out after 75 seconds')
+      throw new Error('LLM call timed out after 75 seconds', { cause: err })
     }
     throw err
   }

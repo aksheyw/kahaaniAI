@@ -97,9 +97,9 @@ A 15-topic curated fallback kicks in if the RSS feeds return fewer than 5 items,
 
 1. **Two-agent split, not one.** A single prompt asking "pick topics + write scripts" produces shallow output. Splitting into Research Agent (picks 3 topics with rationale) → Writer Agent (writes each script and scores it) yields markedly better quality and gives the UI an honest reason to show staged progress.
 
-2. **JSON mode + per-call timeouts.** OpenAI's `response_format: json_object` asks for a bare JSON reply, and a regex fallback for markdown-fenced replies stays as a backup. Each model call has a 75s `AbortController` timeout. ([`api/generate.js:266`](api/generate.js#L266))
+2. **JSON mode + per-call timeouts.** OpenAI's `response_format: json_object` asks for a bare JSON reply, and a regex fallback for markdown-fenced replies stays as a backup. Each model call has a 75s `AbortController` timeout. ([`api/generate.js:345`](api/generate.js#L345))
 
-3. **RSS fallback strategy.** The function tops up the list from 15 curated India-relevant topics when total feed items < 5. ([`api/generate.js:82`](api/generate.js#L82))
+3. **RSS fallback strategy.** The function tops up the list from 15 curated India-relevant topics when total feed items < 5. ([`api/generate.js:153`](api/generate.js#L153))
 
 4. **Topic deduplication via localStorage.** Recent generations' topics are cached client-side and sent as `exclude_topics` on subsequent calls. ([`src/lib/history.js`](src/lib/history.js))
 
@@ -168,7 +168,7 @@ Visit `http://localhost:3000` (Vercel dev) or `http://localhost:5173` (Vite dev)
 ```
 kahaaniAI/
 ├── api/
-│   ├── generate.js      # Vercel serverless function: full pipeline in 296 lines
+│   ├── generate.js      # Vercel serverless function: full pipeline in 375 lines
 │   └── health.js        # /api/health: deployment liveness check
 ├── src/
 │   ├── App.jsx          # Top-level state, generation flow, history management
@@ -196,7 +196,7 @@ kahaaniAI/
 
 <div align="center">
 
-**Built by [Akshey Walia](https://www.linkedin.com/in/aksheywalia/)** · [LinkedIn](https://www.linkedin.com/in/aksheywalia/) · [aksheywalia.in](https://aksheywalia.in)
+**Built by [Akshey Walia](https://www.linkedin.com/in/aksheywalia/)** · [LinkedIn](https://www.linkedin.com/in/aksheywalia/) · [aksheywalia.com](https://www.aksheywalia.com)
 
 *Senior Product Leader · Consumer Platforms at 250M+ Device Scale · AI Product Building · 0-to-1*
 

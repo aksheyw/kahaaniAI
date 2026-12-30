@@ -51,7 +51,7 @@ describe('/api/generate — handshake & validation', () => {
 
 const SCRIPT_OF_12_WORDS = 'One two three four five six seven eight nine ten eleven twelve'
 
-function mockPipelineFetch({ script = SCRIPT_OF_12_WORDS, extraScripts = [], answeredBy, usage, emptyWriterReply = false, topics = ['ISRO mission'] } = {}) {
+function mockPipelineFetch({ script = SCRIPT_OF_12_WORDS, extraScripts = [], answeredBy, usage, emptyWriterReply = false, topics = ['ISRO mission'], failingModels = [] } = {}) {
   const modelCalls = []
   const research = {
     selected_topics: topics.map(topic => ({ topic, content_type: 'inform', category: 'technology', angle: 'a', rationale: 'r' })),
@@ -71,9 +71,12 @@ function mockPipelineFetch({ script = SCRIPT_OF_12_WORDS, extraScripts = [], ans
     if (String(url).includes('openrouter.ai')) {
       const body = JSON.parse(options.body)
       modelCalls.push(body)
-      const isResearch = modelCalls.length === 1
+      if (failingModels.includes(body.model)) {
+        return { ok: false, status: 429, text: async () => 'rate limited' }
+      }
       // A writer call is for one topic. The fake reply names the topic it was asked for.
       const prompt = body.messages[body.messages.length - 1].content
+      const isResearch = prompt.includes('content strategist')
       const askedTopic = topics.find(topic => prompt.includes(`"${topic}"`)) || topics[0]
       const writerReply = { scripts: writer.scripts.map((s, i) => (i === 0 ? { ...s, topic: askedTopic } : s)) }
       const reply = isResearch ? research : writerReply
@@ -81,7 +84,7 @@ function mockPipelineFetch({ script = SCRIPT_OF_12_WORDS, extraScripts = [], ans
       return {
         ok: true,
         json: async () => ({
-          ...(answeredBy ? { model: answeredBy[isResearch ? 0 : 1] } : {}),
+          model: answeredBy ? answeredBy[isResearch ? 0 : 1] : body.model,
           ...(usage ? { usage: usage[isResearch ? 0 : 1] } : {}),
           choices: [{ message: { content }, finish_reason: content ? 'stop' : 'length' }],
         }),
@@ -237,14 +240,14 @@ describe('/api/generate: model, fallback and cost', () => {
     vi.restoreAllMocks()
   })
 
-  it('MODEL-SWAP: asks for Claude Sonnet 5.6 first and names one fallback', async () => {
+  it('MODEL-SWAP: asks Claude Sonnet 5.6 and stops there when it answers', async () => {
     const modelCalls = mockPipelineFetch()
-    await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
+    const { body } = await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
     expect(modelCalls).toHaveLength(2)
     for (const call of modelCalls) {
-      expect(call.models).toEqual([SONNET, FALLBACK])
-      expect(call.model).toBeUndefined()
+      expect(call.model).toBe(SONNET)
     }
+    expect(body.cost_analysis.ai.used_fallback).toBe(false)
   })
 
   it('MODEL-SWAP: sends no temperature, which Claude rejects, and asks for low thinking effort', async () => {
@@ -255,6 +258,49 @@ describe('/api/generate: model, fallback and cost', () => {
       expect(call.reasoning).toEqual({ effort: 'low' })
       expect(call.response_format).toEqual({ type: 'json_object' })
     }
+  })
+
+  it('FALLBACK: retries on the fallback model, with thinking off, when Claude returns an error', async () => {
+    const modelCalls = mockPipelineFetch({ failingModels: [SONNET] })
+    const { status, body } = await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
+    expect(status).toBe(200)
+    // research: Claude fails, fallback answers. writer: the same.
+    expect(modelCalls.map(call => call.model)).toEqual([SONNET, FALLBACK, SONNET, FALLBACK])
+    const fallbackCalls = modelCalls.filter(call => call.model === FALLBACK)
+    for (const call of fallbackCalls) {
+      expect(call.reasoning).toEqual({ effort: 'none' })
+      expect(call).not.toHaveProperty('temperature')
+    }
+    expect(modelCalls[1].messages).toEqual(modelCalls[0].messages)
+    expect(body.scripts).toHaveLength(1)
+    expect(body.cost_analysis.ai.model).toBe(FALLBACK)
+    expect(body.cost_analysis.ai.used_fallback).toBe(true)
+  })
+
+  it('FALLBACK: fails cleanly when both models return an error', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const modelCalls = mockPipelineFetch({ failingModels: [SONNET, FALLBACK] })
+    const { status, body } = await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
+    expect(status).toBe(500)
+    expect(body.error).toBeDefined()
+    expect(modelCalls.map(call => call.model)).toEqual([SONNET, FALLBACK])
+  })
+
+  it('FALLBACK: does not retry after a timeout, so a run stays inside its time budget', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const attempts = []
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, options) => {
+      if (String(url).includes('openrouter.ai')) {
+        attempts.push(JSON.parse(options.body).model)
+        const aborted = new Error('The operation was aborted')
+        aborted.name = 'AbortError'
+        throw aborted
+      }
+      return { text: async () => '<rss><item><title>ISRO launches a new mission</title></item></rss>' }
+    })
+    const { status } = await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
+    expect(status).toBe(500)
+    expect(attempts).toEqual([SONNET])
   })
 
   it('COST: uses the token counts the API reports and the Sonnet list price', async () => {
@@ -338,6 +384,13 @@ describe('/api/generate: model, fallback and cost', () => {
     expect(status).toBe(500)
     expect(body.error).toBeDefined()
     expect(modelCalls).toHaveLength(1)
+  })
+
+  it('tries the fallback model when Claude returns no text', async () => {
+    const modelCalls = mockPipelineFetch({ emptyWriterReply: true })
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
+    expect(modelCalls.map(call => call.model)).toEqual([SONNET, SONNET, FALLBACK])
   })
 
   it('fails cleanly when the model spends its whole budget and returns no text', async () => {

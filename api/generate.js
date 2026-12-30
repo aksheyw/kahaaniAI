@@ -11,11 +11,17 @@ const LLM_CALL_TIMEOUT_MS = 75000
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions'
 
-// OpenRouter tries these in order. If the first returns an error (rate limit,
-// outage, no credit), it moves to the next. The reply names the one that answered.
+// The models, in the order the app tries them. If one returns an error (rate
+// limit, outage, no credit) or no text, the same prompt goes to the next.
+// Each model has its own thinking setting, because one value does not fit both:
+// Claude cannot turn thinking off, and DeepSeek at "low" spent about 6,000
+// tokens thinking per script and ran out of room (measured 30 Dec 2026).
 const PRIMARY_MODEL = 'anthropic/claude-sonnet-5.6'
 const FALLBACK_MODEL = 'deepseek/deepseek-v4.1-flash-1214'
-const MODELS = [PRIMARY_MODEL, FALLBACK_MODEL]
+const MODEL_CHAIN = [
+  { id: PRIMARY_MODEL, reasoning: { effort: 'low' } },
+  { id: FALLBACK_MODEL, reasoning: { effort: 'none' } },
+]
 
 // List prices in US dollars per million tokens, from the OpenRouter models API
 // on 30 Dec 2026. ponytail: a hand-kept table of two models; read prices from
@@ -29,9 +35,7 @@ const HUMAN_RATE_INR_PER_SCRIPT = 650
 const SCRIPTS_PER_RUN = 3
 const ESTIMATE_CONFIDENCE = 85
 
-// Claude always thinks before it writes, and that thinking counts toward
-// max_tokens. Low effort keeps a run inside the function's time budget.
-const REASONING_EFFORT = 'low'
+// Thinking counts toward max_tokens, so these leave room for it.
 const RESEARCH_MAX_TOKENS = 4000
 const WRITER_MAX_TOKENS = 10000 // one script; Hindi in Devanagari needs the most
 
@@ -409,53 +413,64 @@ Respond with this JSON structure:
 }
 
 // Sends one prompt and returns the reply text, the model that answered and the
-// token counts. Every call asks for a JSON reply.
+// token counts. Tries each model in MODEL_CHAIN in turn. Every call asks for a
+// JSON reply.
 async function callLLM(apiKey, prompt, maxTokens) {
-  const body = {
-    models: MODELS,
-    messages: [
-      { role: 'system', content: 'You are a helpful assistant. Always respond with valid JSON.' },
-      { role: 'user', content: prompt },
-    ],
-    max_tokens: maxTokens,
-    reasoning: { effort: REASONING_EFFORT },
-    response_format: { type: 'json_object' },
-  }
-
-  // Per-call timeout to prevent a single call from consuming the entire function budget
+  // One deadline covers every attempt, so a call cannot use more than its
+  // share of the function's time budget.
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), LLM_CALL_TIMEOUT_MS)
+  const failures = []
 
   try {
-    const resp = await fetch(OPENROUTER_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${apiKey}`,
-        // OpenRouter attribution headers (optional, helpful for OpenRouter's usage analytics)
-        'HTTP-Referer': 'https://github.com/aksheyw/kahaaniAI',
-        'X-Title': 'Kahaani AI',
-      },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    })
+    for (const model of MODEL_CHAIN) {
+      try {
+        return await askModel(apiKey, model, prompt, maxTokens, controller.signal)
+      } catch (err) {
+        // A timeout has used the whole budget. Do not start another attempt.
+        if (err.name === 'AbortError') {
+          throw new Error('LLM call timed out after 75 seconds', { cause: err })
+        }
+        failures.push(`${model.id}: ${err.message}`)
+      }
+    }
+    throw new Error(`Every model failed. ${failures.join(' | ')}`)
+  } finally {
     clearTimeout(timeout)
-    if (!resp.ok) {
-      const errText = await resp.text()
-      throw new Error(`OpenRouter API error (${resp.status}): ${errText.substring(0, 200)}`)
-    }
-    const data = await resp.json()
-    const content = data.choices?.[0]?.message?.content
-    if (typeof content !== 'string' || !content.trim()) {
-      // A thinking model can spend its whole token budget before it writes.
-      throw new Error(`Model returned no text (finish_reason: ${data.choices?.[0]?.finish_reason})`)
-    }
-    return { content, model: data.model || PRIMARY_MODEL, usage: data.usage || null }
-  } catch (err) {
-    clearTimeout(timeout)
-    if (err.name === 'AbortError') {
-      throw new Error('LLM call timed out after 75 seconds', { cause: err })
-    }
-    throw err
   }
+}
+
+async function askModel(apiKey, model, prompt, maxTokens, signal) {
+  const resp = await fetch(OPENROUTER_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${apiKey}`,
+      // OpenRouter attribution headers (optional, helpful for OpenRouter's usage analytics)
+      'HTTP-Referer': 'https://github.com/aksheyw/kahaaniAI',
+      'X-Title': 'Kahaani AI',
+    },
+    body: JSON.stringify({
+      model: model.id,
+      messages: [
+        { role: 'system', content: 'You are a helpful assistant. Always respond with valid JSON.' },
+        { role: 'user', content: prompt },
+      ],
+      max_tokens: maxTokens,
+      reasoning: model.reasoning,
+      response_format: { type: 'json_object' },
+    }),
+    signal,
+  })
+  if (!resp.ok) {
+    const errText = await resp.text()
+    throw new Error(`OpenRouter API error (${resp.status}): ${errText.substring(0, 200)}`)
+  }
+  const data = await resp.json()
+  const content = data.choices?.[0]?.message?.content
+  if (typeof content !== 'string' || !content.trim()) {
+    // A thinking model can spend its whole token budget before it writes.
+    throw new Error(`Model returned no text (finish_reason: ${data.choices?.[0]?.finish_reason})`)
+  }
+  return { content, model: data.model || model.id, usage: data.usage || null }
 }

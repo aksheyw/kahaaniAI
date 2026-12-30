@@ -51,7 +51,7 @@ describe('/api/generate — handshake & validation', () => {
 
 const SCRIPT_OF_12_WORDS = 'One two three four five six seven eight nine ten eleven twelve'
 
-function mockPipelineFetch({ script = SCRIPT_OF_12_WORDS } = {}) {
+function mockPipelineFetch({ script = SCRIPT_OF_12_WORDS, extraScripts = [] } = {}) {
   const modelCalls = []
   const research = {
     selected_topics: [{ topic: 'ISRO mission', content_type: 'inform', category: 'technology', angle: 'a', rationale: 'r' }],
@@ -65,7 +65,7 @@ function mockPipelineFetch({ script = SCRIPT_OF_12_WORDS } = {}) {
       word_count: 950,               // the model's own claim: wrong on purpose
       estimated_audio_minutes: 7.5,  // the model's own claim: wrong on purpose
       hook: 'h', confidence_score: { overall: 80 }, confidence_rationale: 'c',
-    }],
+    }, ...extraScripts],
   }
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, options) => {
     if (String(url).includes('openrouter.ai')) {
@@ -141,6 +141,16 @@ describe('/api/generate: pipeline with the model mocked', () => {
     const { body } = await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
     expect(body.scripts[0].script).toBe(SCRIPT_OF_12_WORDS)
     expect(body.scripts[0].word_count).toBe(12)
+  })
+
+  it('survives a script entry that is empty or has no text', async () => {
+    mockPipelineFetch({ extraScripts: [null, { title: 'No text' }] })
+    const { status, body } = await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
+    expect(status).toBe(200)
+    expect(body.scripts).toHaveLength(3)
+    expect(body.scripts[1].word_count).toBe(0)
+    expect(body.scripts[2].word_count).toBe(0)
+    expect(body.totals.total_words).toBe(12)
   })
 
   it('BUG-LABELS: tells the Writer Agent to keep labels out of the script text', async () => {

@@ -49,10 +49,10 @@ export function cleanScript(text) {
     .trim()
 }
 
-function finaliseScript(script) {
-  if (typeof script.script !== 'string') return { ...script, ...measureScript('') }
-  const spokenText = cleanScript(script.script)
-  return { ...script, script: spokenText, ...measureScript(spokenText) }
+function finaliseScript(entry) {
+  if (typeof entry?.script !== 'string') return { ...entry, ...measureScript('') }
+  const spokenText = cleanScript(entry.script)
+  return { ...entry, script: spokenText, ...measureScript(spokenText) }
 }
 
 /**
@@ -241,7 +241,7 @@ Respond with this JSON structure:
     // ── Step 4: Format response with cost analysis ──
     // Keep only the spoken text, and replace the model's self-reported length
     // with a real count of that text.
-    const scripts = (scriptData.scripts || []).map(finaliseScript)
+    const scripts = (Array.isArray(scriptData.scripts) ? scriptData.scripts : []).map(finaliseScript)
     // Use actual prompt + response lengths for accurate cost tracking
     const inTokens = Math.ceil((researchPrompt.length + writerPrompt.length) / 4)
     const outTokens = Math.ceil(((researchResp.length || 500) + writerResp.length) / 4)

@@ -5,11 +5,39 @@
 const VALID_MODES = ['inform', 'imagine', 'both']
 const VALID_LANGUAGES = ['en', 'hi', 'hinglish']
 
-// Per-call timeout for LLM requests (75s each, allowing two calls within 180s budget)
+// Per-call timeout for LLM requests. The research call runs first, then the
+// writer calls run side by side, so two 75s windows fit the 180s function budget.
 const LLM_CALL_TIMEOUT_MS = 75000
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions'
-const MODEL = 'openai/gpt-4.1'
+
+// The models, in the order the app tries them. If one returns an error (rate
+// limit, outage, no credit) or no text, the same prompt goes to the next.
+// Each model has its own thinking setting, because one value does not fit both:
+// Claude cannot turn thinking off, and DeepSeek at "low" spent about 6,000
+// tokens thinking per script and ran out of room (measured 30 Dec 2026).
+const PRIMARY_MODEL = 'anthropic/claude-sonnet-5.6'
+const FALLBACK_MODEL = 'deepseek/deepseek-v4.1-flash-1214'
+const MODEL_CHAIN = [
+  { id: PRIMARY_MODEL, reasoning: { effort: 'low' } },
+  { id: FALLBACK_MODEL, reasoning: { effort: 'none' } },
+]
+
+// List prices in US dollars per million tokens, from the OpenRouter models API
+// on 30 Dec 2026. ponytail: a hand-kept table of two models; read prices from
+// that API at build time if the list grows or a price changes.
+const MODEL_PRICES = {
+  [PRIMARY_MODEL]: { label: 'Claude Sonnet 5.6', input: 2, output: 10 },
+  [FALLBACK_MODEL]: { label: 'DeepSeek V4.1 Flash', input: 0.15, output: 0.6 },
+}
+const USD_TO_INR = 90 // fixed rate used for the rupee figures
+const HUMAN_RATE_INR_PER_SCRIPT = 650
+const SCRIPTS_PER_RUN = 3
+const ESTIMATE_CONFIDENCE = 85
+
+// Thinking counts toward max_tokens, so these leave room for it.
+const RESEARCH_MAX_TOKENS = 4000
+const WRITER_MAX_TOKENS = 10000 // one script; Hindi in Devanagari needs the most
 
 // Limits on the caller's "topics to skip" list. It goes into the prompt, so an
 // unbounded list would let one request run up a large input bill.
@@ -101,6 +129,141 @@ const FALLBACK_TOPICS = [
   'Traditional Ayurveda meets modern wellness trends',
 ]
 
+/**
+ * Reads the JSON object in a model reply. Handles a bare object, an object in
+ * a Markdown code fence, and an object with text around it. Returns null when
+ * none of these parses.
+ */
+function parseModelJson(text) {
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)\s*```/)
+  const braced = text.match(/\{[\s\S]*\}/)
+  const candidates = [text, fenced?.[1], braced?.[0]].filter(Boolean)
+  for (const candidate of candidates) {
+    try {
+      return JSON.parse(candidate)
+    } catch {
+      // try the next shape
+    }
+  }
+  return null
+}
+
+// The scripts in one Writer reply. A reply that cannot be read becomes one
+// entry with no text, so the run still returns the scripts that did work.
+function scriptsFromReply(text) {
+  const parsed = parseModelJson(text)
+  if (!parsed) return [{ error: 'Parse failed', raw: text.substring(0, 500) }]
+  return Array.isArray(parsed.scripts) ? parsed.scripts : []
+}
+
+function buildWriterPrompt(topic, language) {
+  const langTextWriter = language === 'hi' ? 'Hindi (use Devanagari script)'
+    : language === 'hinglish' ? 'Hinglish (Hindi words in Roman script mixed naturally with English, like how young Indians text)'
+    : 'English'
+
+  return `You are a world-class audio scriptwriter creating content for Indian audiences. Your scripts are known for magnetic openings, vivid storytelling, and perfect pacing for audio.
+
+LANGUAGE: ${langTextWriter}
+Write the script in this language.
+
+TOPIC TO WRITE:
+${JSON.stringify(topic, null, 2)}
+
+SAFETY RULE: ${WRITER_SAFETY_RULE}
+
+Write one audio script for this topic following these rules:
+- 800-1200 words
+- First 30 words MUST hook the listener instantly (question, bold claim, vivid scene)
+- Conversational, warm tone — like a brilliant friend explaining over chai
+- Short sentences. Varied rhythm. Pauses built in.
+- For an "inform" script: Make complex topics fascinating and accessible. Use analogies. End with a surprising insight.
+- For an "imagine" script: Rich characters, emotional arcs, sensory details. Draw from Indian cultural context. End with a twist or emotional payoff.
+- End the script with a memorable closing line
+- Rate your confidence in the script honestly
+
+${SCRIPT_TEXT_RULE}
+
+Respond with this JSON structure:
+{"scripts":[{"topic":"Topic title","content_type":"inform or imagine","category":"category","title":"Creative compelling title","script":"Full script text...","word_count":950,"estimated_audio_minutes":7.5,"hook":"First 30 words","confidence_score":{"overall":82,"hook_strength":85,"narrative_flow":80,"emotional_engagement":78,"audio_readiness":84},"confidence_rationale":"Brief honest explanation of strengths and weaknesses"}]}`
+}
+
+/**
+ * The list price of a model, or null when the model is not in the table.
+ * Accepts a dated version of a known model, for example "<id>-20261221".
+ */
+export function priceFor(modelId) {
+  if (typeof modelId !== 'string') return null
+  const known = Object.keys(MODEL_PRICES).find(id => modelId === id || modelId.startsWith(`${id}-`))
+  return known ? MODEL_PRICES[known] : null
+}
+
+// One model call's tokens and cost. Uses the API's own token counts when it
+// sends them, and a guess of 4 characters per token when it does not.
+function costOfCall({ prompt, content, model, usage }) {
+  const knownPrice = priceFor(model)
+  const hasUsage = Number.isFinite(usage?.prompt_tokens) && Number.isFinite(usage?.completion_tokens)
+  const price = knownPrice || MODEL_PRICES[PRIMARY_MODEL]
+  const input = hasUsage ? usage.prompt_tokens : Math.ceil(prompt.length / 4)
+  const output = hasUsage ? usage.completion_tokens : Math.ceil(content.length / 4)
+  return {
+    input,
+    output,
+    usd: (input * price.input + output * price.output) / 1000000,
+    measured: hasUsage && knownPrice !== null,
+    price,
+  }
+}
+
+function describePrices(prices) {
+  return [...new Set(prices)]
+    .map(p => `${p.label} ($${p.input}/M input, $${p.output}/M output tokens)`)
+    .join(' and ')
+}
+
+/**
+ * The cost block of the response: what this run cost, what a freelancer would
+ * charge, and the gap between the two.
+ */
+function buildCostAnalysis(calls) {
+  const costs = calls.map(costOfCall)
+  const inTokens = costs.reduce((sum, c) => sum + c.input, 0)
+  const outTokens = costs.reduce((sum, c) => sum + c.output, 0)
+  const totalUSD = costs.reduce((sum, c) => sum + c.usd, 0)
+  const totalINR = totalUSD * USD_TO_INR
+  const measured = costs.every(c => c.measured)
+  const priceNote = `Priced at the list price of ${describePrices(costs.map(c => c.price))} at ₹${USD_TO_INR}/USD.`
+  const humanTotal = HUMAN_RATE_INR_PER_SCRIPT * SCRIPTS_PER_RUN
+
+  return {
+    ai: {
+      total_usd: Math.round(totalUSD * 10000) / 10000,
+      total_inr: Math.round(totalINR * 100) / 100,
+      per_script_inr: Math.round((totalINR / SCRIPTS_PER_RUN) * 100) / 100,
+      tokens: { input: inTokens, output: outTokens, total: inTokens + outTokens },
+      model: calls[calls.length - 1].model,
+      provider: 'OpenRouter',
+      used_fallback: calls.some(c => priceFor(c.model) !== MODEL_PRICES[PRIMARY_MODEL]),
+      is_estimate: !measured,
+      estimation_method: measured
+        ? 'Token counts are the ones the API reported for this run.'
+        : 'Token count approximated at ~4 characters per token. Actual API usage may vary ±15%.',
+      confidence: measured ? null : ESTIMATE_CONFIDENCE,
+      basis_note: measured
+        ? `Token counts are the ones the API reported for this run. ${priceNote}`
+        : `Token count approximated at ~4 chars/token from measured prompt and response lengths. ${priceNote} Actual cost may vary ±15%.`,
+    },
+    human: {
+      total_inr: humanTotal,
+      per_script_inr: HUMAN_RATE_INR_PER_SCRIPT,
+      basis: 'Indian freelance content marketplace — entry-level rate (Pepper Content, Fiverr India)',
+    },
+    savings: {
+      multiplier: totalINR > 0 ? Math.round(humanTotal / totalINR) + 'x' : 'N/A',
+      saved_inr: Math.round(humanTotal - totalINR),
+    },
+  }
+}
+
 export default async function handler(req, res) {
   // CORS — restrict to same origin in production
   const allowedOrigin = process.env.ALLOWED_ORIGIN || '*'
@@ -191,84 +354,28 @@ Select exactly 3 topics with highest audio content potential for Indian audience
 Respond with this JSON structure:
 {"selected_topics":[{"topic":"Topic title","content_type":"inform or imagine","category":"news|culture|mythology|drama|technology|sports|politics|entertainment|finance|health","angle":"Suggested creative angle","rationale":"Why high potential"}],"research_summary":"2-line summary of trending landscape","topics_analyzed":${news.length + trends.length}}`
 
-    const researchResp = await callLLM(API_KEY, researchPrompt, 0.7, 2000, true)
+    const researchCall = await callLLM(API_KEY, researchPrompt, RESEARCH_MAX_TOKENS)
+    const researchResp = researchCall.content
 
-    let research
-    try {
-      research = JSON.parse(researchResp)
-    } catch {
-      // Fallback parsing for non-JSON responses
-      const m = researchResp.match(/```(?:json)?\s*([\s\S]*?)\s*```/)
-      if (m) research = JSON.parse(m[1])
-      else {
-        const om = researchResp.match(/\{[\s\S]*?\}(?=[^}]*$)/)
-        if (om) research = JSON.parse(om[0])
-        else throw new Error('Cannot parse research response')
-      }
-    }
+    const research = parseModelJson(researchResp)
+    if (!research) throw new Error('Cannot parse research response')
 
-    // ── Step 3: Writer Agent — write 3 scripts ──
-    const langTextWriter = language === 'hi' ? 'Hindi (use Devanagari script)'
-      : language === 'hinglish' ? 'Hinglish (Hindi words in Roman script mixed naturally with English, like how young Indians text)'
-      : 'English'
+    const selectedTopics = (Array.isArray(research.selected_topics) ? research.selected_topics : [])
+      .slice(0, SCRIPTS_PER_RUN)
+    if (selectedTopics.length === 0) throw new Error('Research returned no topics')
 
-    const topics = JSON.stringify(research.selected_topics, null, 2)
-
-    const writerPrompt = `You are a world-class audio scriptwriter creating content for Indian audiences. Your scripts are known for magnetic openings, vivid storytelling, and perfect pacing for audio.
-
-LANGUAGE: ${langTextWriter}
-Write ALL scripts in this language.
-
-TOPICS TO WRITE:
-${topics}
-
-SAFETY RULE: ${WRITER_SAFETY_RULE}
-
-For each of the 3 topics, write an audio script following these rules:
-- 800-1200 words per script
-- First 30 words MUST hook the listener instantly (question, bold claim, vivid scene)
-- Conversational, warm tone — like a brilliant friend explaining over chai
-- Short sentences. Varied rhythm. Pauses built in.
-- For "inform" scripts: Make complex topics fascinating and accessible. Use analogies. End with a surprising insight.
-- For "imagine" scripts: Rich characters, emotional arcs, sensory details. Draw from Indian cultural context. End with a twist or emotional payoff.
-- End each script with a memorable closing line
-- Rate your confidence in each script honestly
-
-${SCRIPT_TEXT_RULE}
-
-Respond with this JSON structure:
-{"scripts":[{"topic":"Topic title","content_type":"inform or imagine","category":"category","title":"Creative compelling title","script":"Full script text...","word_count":950,"estimated_audio_minutes":7.5,"hook":"First 30 words","confidence_score":{"overall":82,"hook_strength":85,"narrative_flow":80,"emotional_engagement":78,"audio_readiness":84},"confidence_rationale":"Brief honest explanation of strengths and weaknesses"}]}`
-
-    const writerResp = await callLLM(API_KEY, writerPrompt, 0.8, 8000, true)
-
-    let scriptData
-    try {
-      scriptData = JSON.parse(writerResp)
-    } catch {
-      // Fallback parsing for non-JSON responses
-      const m = writerResp.match(/```(?:json)?\s*([\s\S]*?)\s*```/)
-      if (m) scriptData = JSON.parse(m[1])
-      else {
-        const om = writerResp.match(/\{[\s\S]*?\}(?=[^}]*$)/)
-        if (om) scriptData = JSON.parse(om[0])
-        else scriptData = { scripts: [{ error: 'Parse failed', raw: writerResp.substring(0, 500) }] }
-      }
-    }
+    // ── Step 3: Writer Agent — one call per topic, all at the same time ──
+    // One long call for all three scripts took about a minute. Three short
+    // calls side by side finish in the time of the slowest one.
+    const writerPrompts = selectedTopics.map(topic => buildWriterPrompt(topic, language))
+    const writerCalls = await Promise.all(
+      writerPrompts.map(prompt => callLLM(API_KEY, prompt, WRITER_MAX_TOKENS))
+    )
 
     // ── Step 4: Format response with cost analysis ──
     // Keep only the spoken text, and replace the model's self-reported length
     // with a real count of that text.
-    const scripts = (Array.isArray(scriptData.scripts) ? scriptData.scripts : []).map(finaliseScript)
-    // Use actual prompt + response lengths for accurate cost tracking
-    const inTokens = Math.ceil((researchPrompt.length + writerPrompt.length) / 4)
-    const outTokens = Math.ceil(((researchResp.length || 500) + writerResp.length) / 4)
-    const inCost = (inTokens / 1000000) * 2   // GPT-4.1: $2/M input
-    const outCost = (outTokens / 1000000) * 8  // GPT-4.1: $8/M output
-    const totalUSD = inCost + outCost
-    const totalINR = totalUSD * 90             // ₹90/USD (Feb 2026, actual ~₹90.66)
-    const humanPerScript = 650
-    const humanTotal = humanPerScript * 3
-
+    const scripts = writerCalls.flatMap(call => scriptsFromReply(call.content)).map(finaliseScript)
     const { totalWords, totalMins } = scripts.reduce(
       (acc, s) => ({
         totalWords: acc.totalWords + (s.word_count || 0),
@@ -286,7 +393,7 @@ Respond with this JSON structure:
         summary: research.research_summary,
         topics_analyzed: research.topics_analyzed,
         sources: ['Google News India', 'Google Trends India'],
-        selected_topics: research.selected_topics,
+        selected_topics: selectedTopics,
       },
       scripts,
       totals: {
@@ -294,29 +401,10 @@ Respond with this JSON structure:
         total_words: totalWords,
         total_audio_minutes: Math.round(totalMins * 10) / 10,
       },
-      cost_analysis: {
-        ai: {
-          total_usd: Math.round(totalUSD * 10000) / 10000,
-          total_inr: Math.round(totalINR * 100) / 100,
-          per_script_inr: Math.round((totalINR / 3) * 100) / 100,
-          tokens: { input: inTokens, output: outTokens, total: inTokens + outTokens },
-          model: MODEL,
-          provider: 'OpenRouter',
-          is_estimate: true,
-          estimation_method: 'Token count approximated at ~4 characters per token. Actual API usage may vary ±15%.',
-          confidence: 85,
-          confidence_note: 'High confidence — based on official GPT-4.1 pricing ($2/M input, $8/M output) and measured prompt/response lengths. Exchange rate ₹90/USD (Feb 2026). Primary variance from token-to-character ratio estimation.',
-        },
-        human: {
-          total_inr: humanTotal,
-          per_script_inr: humanPerScript,
-          basis: 'Indian freelance content marketplace — entry-level rate (Pepper Content, Fiverr India)',
-        },
-        savings: {
-          multiplier: totalINR > 0 ? Math.round(humanTotal / totalINR) + 'x' : 'N/A',
-          saved_inr: Math.round(humanTotal - totalINR),
-        },
-      },
+      cost_analysis: buildCostAnalysis([
+        { prompt: researchPrompt, ...researchCall },
+        ...writerCalls.map((call, i) => ({ prompt: writerPrompts[i], ...call })),
+      ]),
     })
   } catch (err) {
     console.error('Kahaani API error:', err.message)
@@ -324,52 +412,65 @@ Respond with this JSON structure:
   }
 }
 
-async function callLLM(apiKey, prompt, temperature, maxTokens, jsonMode = false) {
-  const body = {
-    model: MODEL,
-    messages: [
-      ...(jsonMode
-        ? [{ role: 'system', content: 'You are a helpful assistant. Always respond with valid JSON.' }]
-        : []),
-      { role: 'user', content: prompt },
-    ],
-    temperature,
-    max_tokens: maxTokens,
-  }
-
-  if (jsonMode) {
-    body.response_format = { type: 'json_object' }
-  }
-
-  // Per-call timeout to prevent a single call from consuming the entire function budget
+// Sends one prompt and returns the reply text, the model that answered and the
+// token counts. Tries each model in MODEL_CHAIN in turn. Every call asks for a
+// JSON reply.
+async function callLLM(apiKey, prompt, maxTokens) {
+  // One deadline covers every attempt, so a call cannot use more than its
+  // share of the function's time budget.
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), LLM_CALL_TIMEOUT_MS)
+  const failures = []
 
   try {
-    const resp = await fetch(OPENROUTER_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${apiKey}`,
-        // OpenRouter attribution headers (optional, helpful for OpenRouter's usage analytics)
-        'HTTP-Referer': 'https://github.com/aksheyw/kahaaniAI',
-        'X-Title': 'Kahaani AI',
-      },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    })
-    clearTimeout(timeout)
-    if (!resp.ok) {
-      const errText = await resp.text()
-      throw new Error(`OpenRouter API error (${resp.status}): ${errText.substring(0, 200)}`)
+    for (const model of MODEL_CHAIN) {
+      try {
+        return await askModel(apiKey, model, prompt, maxTokens, controller.signal)
+      } catch (err) {
+        // A timeout has used the whole budget. Do not start another attempt.
+        if (err.name === 'AbortError') {
+          throw new Error(`LLM call timed out after ${LLM_CALL_TIMEOUT_MS / 1000} seconds`, { cause: err })
+        }
+        failures.push(`${model.id}: ${err.message}`)
+      }
     }
-    const data = await resp.json()
-    return data.choices[0].message.content
-  } catch (err) {
+    throw new Error(`Every model failed. ${failures.join(' | ')}`)
+  } finally {
     clearTimeout(timeout)
-    if (err.name === 'AbortError') {
-      throw new Error('LLM call timed out after 75 seconds', { cause: err })
-    }
-    throw err
   }
+}
+
+async function askModel(apiKey, model, prompt, maxTokens, signal) {
+  const resp = await fetch(OPENROUTER_URL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${apiKey}`,
+      // OpenRouter attribution headers (optional, helpful for OpenRouter's usage analytics)
+      'HTTP-Referer': 'https://github.com/aksheyw/kahaaniAI',
+      'X-Title': 'Kahaani AI',
+    },
+    body: JSON.stringify({
+      model: model.id,
+      messages: [
+        { role: 'system', content: 'You are a helpful assistant. Always respond with valid JSON.' },
+        { role: 'user', content: prompt },
+      ],
+      max_tokens: maxTokens,
+      reasoning: model.reasoning,
+      response_format: { type: 'json_object' },
+    }),
+    signal,
+  })
+  if (!resp.ok) {
+    const errText = await resp.text()
+    throw new Error(`OpenRouter API error (${resp.status}): ${errText.substring(0, 200)}`)
+  }
+  const data = await resp.json()
+  const content = data.choices?.[0]?.message?.content
+  if (typeof content !== 'string' || !content.trim()) {
+    // A thinking model can spend its whole token budget before it writes.
+    throw new Error(`Model returned no text (finish_reason: ${data.choices?.[0]?.finish_reason})`)
+  }
+  return { content, model: data.model || model.id, usage: data.usage || null }
 }

@@ -7,7 +7,7 @@
 [![Live Demo](https://img.shields.io/badge/Live_Demo-kahaani--ai--livid.vercel.app-F5A623?style=for-the-badge)](https://kahaani-ai-livid.vercel.app)
 [![CI](https://github.com/aksheyw/kahaaniAI/actions/workflows/ci.yml/badge.svg)](https://github.com/aksheyw/kahaaniAI/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](LICENSE)
-![Built With](https://img.shields.io/badge/Built_With-React_·_Vercel_·_OpenAI-black?style=for-the-badge)
+![Built With](https://img.shields.io/badge/Built_With-React_·_Vercel_·_Claude-black?style=for-the-badge)
 
 [**→ Try the live demo**](https://kahaani-ai-livid.vercel.app)
 
@@ -19,7 +19,7 @@ I built Kahaani AI to show that the script, the bottleneck in Indian audio conte
 
 <p align="center">
   <img src="docs/how-three-scripts-get-written.svg"
-     alt="What happens when you press Generate. Step 1, you pick a mode (Inform, Imagine or Both, meaning news explainers, fiction or a mix) and a language (English, Hindi or Hinglish). Step 2, research, then write: the app reads the news feeds from Google News and Google Trends for India, topped up from 15 curated topics if few arrive; a Research agent picks the 3 topics that should work best as audio; a Writer agent writes the 3 scripts and scores each one. Step 3, you get 3 audio scripts, each with an AI Confidence score covering hook strength, narrative flow, emotional engagement and audio readiness, and a cost estimate comparing the estimated AI cost with a freelancer at ₹650 a script."
+     alt="What happens when you press Generate. Step 1, you pick a mode (Inform, Imagine or Both, meaning news explainers, fiction or a mix) and a language (English, Hindi or Hinglish). Step 2, research, then write: the app reads the news feeds from Google News and Google Trends for India, topped up from 15 curated topics if few arrive; a Research agent picks the 3 topics that should work best as audio; a Writer agent writes the 3 scripts and scores each one. Step 3, you get 3 audio scripts, each with an AI Confidence score covering hook strength, narrative flow, emotional engagement and audio readiness, and a cost comparison of the measured AI cost with a freelancer at ₹650 a script."
      width="900" />
 </p>
 
@@ -59,11 +59,11 @@ Why I built it this way, and what I left out on purpose, is in [CASE-STUDY.md](C
 
 | Metric | AI (this app) | Human freelancer |
 |---|---|---|
-| **Cost for 3 scripts** | **a few rupees**, estimated by the app on every run (₹2.85 in a live run on 16 Oct 2026) | ₹1,950 (₹650 a script) |
+| **Cost for 3 scripts** | **about ₹10**, measured by the app on every run (₹9.47 to ₹13.53 across four test runs on 30 Dec 2026) | ₹1,950 (₹650 a script) |
 | **Turnaround** | **a couple of minutes** | 2–3 days |
 | **AI Confidence** | The Writer agent scores its own scripts for hook strength, narrative flow, emotional engagement and audio readiness | Subjective |
 
-Cost basis: GPT-4.1 pricing (~$2/M input, $8/M output) × measured prompt/response lengths × ₹90/USD. Human rate: ₹650 a script, an entry-level rate on Indian freelance content marketplaces (Pepper Content, Fiverr India). The cost figures are reproducible from the [`api/generate.js`](api/generate.js) cost-tracking logic, so re-run with current model rates to update.
+Cost basis: the token counts the API reports for each run × the list price of the model that answered (Claude Sonnet 5.6: $2/M input, $10/M output) × ₹90/USD. Human rate: ₹650 a script, an entry-level rate on Indian freelance content marketplaces (Pepper Content, Fiverr India). The cost figures are reproducible from the [`api/generate.js`](api/generate.js) cost-tracking logic, so update the price table there when model rates change.
 
 </details>
 
@@ -77,13 +77,13 @@ flowchart LR
     A[React + Vite UI<br/>Tailwind · Framer Motion] -->|POST /api/generate| B[Vercel Serverless<br/>Node.js function]
     B -->|fetch| C[Google News<br/>India RSS]
     B -->|fetch| D[Google Trends<br/>India RSS]
-    B -->|chat completion<br/>JSON mode| E[GPT-4.1 via OpenRouter<br/>Research Agent]
-    E -->|3 selected topics| F[GPT-4.1 via OpenRouter<br/>Writer Agent]
+    B -->|chat completion<br/>JSON mode| E[Claude Sonnet 5.6 via OpenRouter<br/>Research Agent]
+    E -->|3 selected topics| F[Claude Sonnet 5.6 via OpenRouter<br/>Writer Agent, 3 calls in parallel]
     F -->|3 scripts + scores| G[Cost analysis<br/>+ format response]
     G -->|JSON| A
 ```
 
-Two-agent design: a **Research Agent** picks three topics from up to 30 news and search items, and a **Writer Agent** writes a script for each, with a self-rated AI Confidence score.
+Two-agent design: a **Research Agent** picks three topics from up to 30 news and search items, and a **Writer Agent** writes a script for each, with a self-rated AI Confidence score. The three Writer calls run at the same time. If Claude returns an error, the same prompt goes to a second model, DeepSeek V4.1 Flash.
 
 A 15-topic curated fallback kicks in if the RSS feeds return fewer than 5 items, so sparse feeds never dead-end the demo for a recruiter.
 
@@ -97,13 +97,15 @@ A 15-topic curated fallback kicks in if the RSS feeds return fewer than 5 items,
 
 1. **Two-agent split, not one.** A single prompt asking "pick topics + write scripts" produces shallow output. Splitting into Research Agent (picks 3 topics with rationale) → Writer Agent (writes each script and scores it) yields markedly better quality and gives the UI an honest reason to show staged progress.
 
-2. **JSON mode + per-call timeouts.** OpenAI's `response_format: json_object` asks for a bare JSON reply, and a regex fallback for markdown-fenced replies stays as a backup. Each model call has a 75s `AbortController` timeout. ([`api/generate.js:345`](api/generate.js#L345))
+2. **JSON mode + per-call timeouts.** `response_format: json_object` asks for a bare JSON reply, and a regex fallback for markdown-fenced replies stays as a backup. Each model call has a 75s `AbortController` timeout. ([`api/generate.js:421`](api/generate.js#L421))
 
-3. **RSS fallback strategy.** The function tops up the list from 15 curated India-relevant topics when total feed items < 5. ([`api/generate.js:153`](api/generate.js#L153))
+3. **RSS fallback strategy.** The function tops up the list from 15 curated India-relevant topics when total feed items < 5. ([`api/generate.js:316`](api/generate.js#L316))
 
 4. **Topic deduplication via localStorage.** Recent generations' topics are cached client-side and sent as `exclude_topics` on subsequent calls. ([`src/lib/history.js`](src/lib/history.js))
 
-5. **Cost transparency, with confidence levels.** The cost analysis surface shows AI cost (₹), human cost (₹), savings multiplier, and an "85% confidence" badge with a footnote explaining the ±15% variance window from token-to-character estimation. Honest framing matters more than impressive numbers.
+5. **Cost transparency.** The cost analysis surface shows AI cost (₹), human cost (₹) and the savings multiplier. The AI cost uses the token counts the API reports for the run, and a footnote names the model and its list price. If the API sends no counts, the app falls back to a character-based estimate and shows an "85% confidence" badge with the ±15% variance window. Honest framing matters more than impressive numbers.
+
+6. **Parallel writer calls, and a second model behind the first.** Claude writes the full 800–1200 words the brief asks for, so one call for all three scripts took 57 seconds. Each script now gets its own call and the three run side by side: a full English run dropped from 74 seconds to 32. If Claude returns an error or no text, the app sends the same prompt to DeepSeek V4.1 Flash, with that model's own settings.
 
 </details>
 
@@ -133,7 +135,7 @@ A few notes from the build that future-me (and forkers) will appreciate:
 | Animation | **Framer Motion** | Staged loading transitions and AnimatePresence for smooth result reveals. |
 | Icons | **Lucide React** | Consistent SVG icon system. |
 | Backend | **Vercel Serverless (Node.js)** | One-file backend. No infra to manage. Auto-scales. |
-| AI | **OpenAI via OpenRouter** with `response_format: json_object` | OpenRouter gives one billing surface for any model + reliable structured output. This build uses GPT-4.1, set as a constant in `api/generate.js`. |
+| AI | **Claude Sonnet 5.6 via OpenRouter** with `response_format: json_object` | OpenRouter gives one billing surface for any model + reliable structured output. The model order (Claude Sonnet 5.6, then DeepSeek V4.1 Flash as the fallback) is a constant in `api/generate.js`. |
 | Hosting | **Vercel** | Auto-deploy from `main`. Edge network. 180s function budget. |
 
 **Run locally**
@@ -168,7 +170,7 @@ Visit `http://localhost:3000` (Vercel dev) or `http://localhost:5173` (Vite dev)
 ```
 kahaaniAI/
 ├── api/
-│   ├── generate.js      # Vercel serverless function: full pipeline in 375 lines
+│   ├── generate.js      # Vercel serverless function: full pipeline in 476 lines
 │   └── health.js        # /api/health: deployment liveness check
 ├── src/
 │   ├── App.jsx          # Top-level state, generation flow, history management

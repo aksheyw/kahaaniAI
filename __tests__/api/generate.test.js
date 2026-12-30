@@ -6,7 +6,7 @@
 //   - Configuration errors
 
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest'
-import handler, { measureScript } from '../../api/generate.js'
+import handler, { measureScript, cleanScript } from '../../api/generate.js'
 import { callHandler } from '../helpers.js'
 
 describe('/api/generate — handshake & validation', () => {
@@ -51,7 +51,7 @@ describe('/api/generate — handshake & validation', () => {
 
 const SCRIPT_OF_12_WORDS = 'One two three four five six seven eight nine ten eleven twelve'
 
-function mockPipelineFetch() {
+function mockPipelineFetch({ script = SCRIPT_OF_12_WORDS } = {}) {
   const modelCalls = []
   const research = {
     selected_topics: [{ topic: 'ISRO mission', content_type: 'inform', category: 'technology', angle: 'a', rationale: 'r' }],
@@ -61,7 +61,7 @@ function mockPipelineFetch() {
   const writer = {
     scripts: [{
       topic: 'ISRO mission', content_type: 'inform', category: 'technology', title: 'T',
-      script: SCRIPT_OF_12_WORDS,
+      script,
       word_count: 950,               // the model's own claim: wrong on purpose
       estimated_audio_minutes: 7.5,  // the model's own claim: wrong on purpose
       hook: 'h', confidence_score: { overall: 80 }, confidence_rationale: 'c',
@@ -98,6 +98,25 @@ describe('measureScript: real length, not the model\'s claim', () => {
   })
 })
 
+describe('cleanScript: only the words to be read aloud', () => {
+  it('BUG-LABELS: drops metadata lines the model adds after the script', () => {
+    const raw = 'First line.\n\nLast line.\n\nWord Count: 844\nEstimated Audio Minutes: 7\nHook: First line.\n'
+    expect(cleanScript(raw)).toBe('First line.\n\nLast line.')
+  })
+
+  it('BUG-LABELS: removes a "Closing line:" label and keeps the sentence', () => {
+    expect(cleanScript('Body.\n\nClosing line: “Every pixel tells a story.”')).toBe('Body.\n\n“Every pixel tells a story.”')
+  })
+
+  it('leaves a clean script unchanged', () => {
+    expect(cleanScript('One.\n\nTwo: three.')).toBe('One.\n\nTwo: three.')
+  })
+
+  it('keeps a mid-script line that merely starts with the word hook', () => {
+    expect(cleanScript('Hook: this is how it starts.\n\nThe end.')).toBe('Hook: this is how it starts.\n\nThe end.')
+  })
+})
+
 describe('/api/generate: pipeline with the model mocked', () => {
   beforeEach(() => {
     process.env.KAHAANI_AI_OPENROUTER_API_KEY = 'test-key-not-real'
@@ -115,6 +134,19 @@ describe('/api/generate: pipeline with the model mocked', () => {
     expect(body.scripts[0].estimated_audio_minutes).toBe(0.1)
     expect(body.totals.total_words).toBe(12)
     expect(body.totals.total_audio_minutes).toBe(0.1)
+  })
+
+  it('BUG-LABELS: returns the cleaned script and counts only its words', async () => {
+    mockPipelineFetch({ script: SCRIPT_OF_12_WORDS + '\n\nWord Count: 950\nHook: h' })
+    const { body } = await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
+    expect(body.scripts[0].script).toBe(SCRIPT_OF_12_WORDS)
+    expect(body.scripts[0].word_count).toBe(12)
+  })
+
+  it('BUG-LABELS: tells the Writer Agent to keep labels out of the script text', async () => {
+    const modelCalls = mockPipelineFetch()
+    await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
+    expect(modelCalls[1].messages.at(-1).content).toMatch(/only the words to be read aloud/i)
   })
 
   it('BUG-TOPICS: tells the Research Agent which topics it must not select', async () => {

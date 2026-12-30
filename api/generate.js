@@ -28,6 +28,33 @@ For "imagine" topics, the angle must use invented characters and invented events
 
 const WRITER_SAFETY_RULE = 'Never dramatise a real death, crime or accident, and never invent details about a real private individual. If a topic would need that, write about the wider theme instead.'
 
+const SCRIPT_TEXT_RULE = 'The "script" value must contain only the words to be read aloud. Put no labels in it (such as "Hook:" or "Closing line:"), no headings, no word count and no notes.'
+
+// Lines the model sometimes adds after the script, despite the rule above.
+const TRAILING_METADATA_LINE = /^\s*(word count|estimated audio minutes|audio minutes|hook)\s*:/i
+const CLOSING_LINE_LABEL = /^\s*closing line\s*:\s*/i
+
+/**
+ * Returns only the words to be read aloud: drops metadata lines left at the
+ * end of the script and removes a "Closing line:" label, keeping its sentence.
+ */
+export function cleanScript(text) {
+  const lines = String(text ?? '').split('\n')
+  const isNoise = line => line.trim() === '' || TRAILING_METADATA_LINE.test(line)
+  const lastSpokenLine = lines.findLastIndex(line => !isNoise(line))
+  return lines
+    .slice(0, lastSpokenLine + 1)
+    .map(line => line.replace(CLOSING_LINE_LABEL, ''))
+    .join('\n')
+    .trim()
+}
+
+function finaliseScript(script) {
+  if (typeof script.script !== 'string') return { ...script, ...measureScript('') }
+  const spokenText = cleanScript(script.script)
+  return { ...script, script: spokenText, ...measureScript(spokenText) }
+}
+
 /**
  * Measures a script from its text. The model also reports a word count and a
  * duration, but it overstates both, so the app counts for itself.
@@ -178,6 +205,8 @@ Write ALL scripts in this language.
 TOPICS TO WRITE:
 ${topics}
 
+SAFETY RULE: ${WRITER_SAFETY_RULE}
+
 For each of the 3 topics, write an audio script following these rules:
 - 800-1200 words per script
 - First 30 words MUST hook the listener instantly (question, bold claim, vivid scene)
@@ -186,8 +215,9 @@ For each of the 3 topics, write an audio script following these rules:
 - For "inform" scripts: Make complex topics fascinating and accessible. Use analogies. End with a surprising insight.
 - For "imagine" scripts: Rich characters, emotional arcs, sensory details. Draw from Indian cultural context. End with a twist or emotional payoff.
 - End each script with a memorable closing line
-- ${WRITER_SAFETY_RULE}
 - Rate your confidence in each script honestly
+
+${SCRIPT_TEXT_RULE}
 
 Respond with this JSON structure:
 {"scripts":[{"topic":"Topic title","content_type":"inform or imagine","category":"category","title":"Creative compelling title","script":"Full script text...","word_count":950,"estimated_audio_minutes":7.5,"hook":"First 30 words","confidence_score":{"overall":82,"hook_strength":85,"narrative_flow":80,"emotional_engagement":78,"audio_readiness":84},"confidence_rationale":"Brief honest explanation of strengths and weaknesses"}]}`
@@ -209,8 +239,9 @@ Respond with this JSON structure:
     }
 
     // ── Step 4: Format response with cost analysis ──
-    // Replace the model's self-reported length with a real count of the text.
-    const scripts = (scriptData.scripts || []).map(s => ({ ...s, ...measureScript(s.script) }))
+    // Keep only the spoken text, and replace the model's self-reported length
+    // with a real count of that text.
+    const scripts = (scriptData.scripts || []).map(finaliseScript)
     // Use actual prompt + response lengths for accurate cost tracking
     const inTokens = Math.ceil((researchPrompt.length + writerPrompt.length) / 4)
     const outTokens = Math.ceil(((researchResp.length || 500) + writerResp.length) / 4)

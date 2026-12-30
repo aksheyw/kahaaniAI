@@ -1,6 +1,8 @@
 import { motion } from 'framer-motion'
 import { Info } from 'lucide-react'
 
+const LEGACY_COST_NOTE = 'Token count approximated at ~4 chars/token from measured prompt and response lengths. Based on official GPT-4.1 API pricing ($2/M input, $8/M output tokens) at ₹90/USD. Actual cost may vary ±15%.'
+
 export default function ResultsSummary({ data }) {
   const { totals, cost_analysis } = data
   const savings = cost_analysis?.savings?.multiplier || '—'
@@ -11,6 +13,9 @@ export default function ResultsSummary({ data }) {
   const humanPerScript = cost_analysis?.human?.per_script_inr || 650
   const aiConfidence = cost_analysis?.ai?.confidence || null
   const isEstimate = cost_analysis?.ai?.is_estimate || false
+  // A result saved before the model changed has no note of its own. Those runs
+  // used GPT-4.1, so they keep the note that was true for them.
+  const aiBasis = cost_analysis?.ai?.basis_note || LEGACY_COST_NOTE
 
   return (
     <motion.div
@@ -66,7 +71,7 @@ export default function ResultsSummary({ data }) {
 
         {/* Basis footnote */}
         <p className="mt-3 text-[10px] text-[#888] leading-relaxed">
-          {isEstimate ? '*AI cost is an estimate — ' : ''}Token count approximated at ~4 chars/token from measured prompt and response lengths. Based on official GPT-4.1 API pricing ($2/M input, $8/M output tokens) at ₹90/USD. Actual cost may vary ±15%. Human cost based on {humanBasis}. Professional audio scriptwriting rates are typically ₹1,500-5,000/script — real savings may be significantly higher.
+          {isEstimate ? '*AI cost is an estimate — ' : ''}{aiBasis} Human cost based on {humanBasis}. Professional audio scriptwriting rates are typically ₹1,500-5,000/script — real savings may be significantly higher.
         </p>
       </div>
     </motion.div>

@@ -6,7 +6,7 @@
 //   - Configuration errors
 
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest'
-import handler, { measureScript, cleanScript } from '../../api/generate.js'
+import handler, { measureScript, cleanScript, priceFor } from '../../api/generate.js'
 import { callHandler } from '../helpers.js'
 
 describe('/api/generate — handshake & validation', () => {
@@ -51,7 +51,7 @@ describe('/api/generate — handshake & validation', () => {
 
 const SCRIPT_OF_12_WORDS = 'One two three four five six seven eight nine ten eleven twelve'
 
-function mockPipelineFetch({ script = SCRIPT_OF_12_WORDS, extraScripts = [] } = {}) {
+function mockPipelineFetch({ script = SCRIPT_OF_12_WORDS, extraScripts = [], answeredBy, usage, emptyWriterReply = false } = {}) {
   const modelCalls = []
   const research = {
     selected_topics: [{ topic: 'ISRO mission', content_type: 'inform', category: 'technology', angle: 'a', rationale: 'r' }],
@@ -71,8 +71,17 @@ function mockPipelineFetch({ script = SCRIPT_OF_12_WORDS, extraScripts = [] } = 
     if (String(url).includes('openrouter.ai')) {
       const body = JSON.parse(options.body)
       modelCalls.push(body)
-      const reply = modelCalls.length === 1 ? research : writer
-      return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify(reply) } }] }) }
+      const isResearch = modelCalls.length === 1
+      const reply = isResearch ? research : writer
+      const content = !isResearch && emptyWriterReply ? '' : JSON.stringify(reply)
+      return {
+        ok: true,
+        json: async () => ({
+          ...(answeredBy ? { model: answeredBy[isResearch ? 0 : 1] } : {}),
+          ...(usage ? { usage: usage[isResearch ? 0 : 1] } : {}),
+          choices: [{ message: { content }, finish_reason: content ? 'stop' : 'length' }],
+        }),
+      }
     }
     return { text: async () => '<rss><item><title>ISRO launches a new mission</title></item></rss>' }
   })
@@ -187,5 +196,110 @@ describe('/api/generate: pipeline with the model mocked', () => {
     await callHandler(handler, { method: 'POST', body: { mode: 'imagine', language: 'en' } })
     const writerPrompt = modelCalls[1].messages.at(-1).content
     expect(writerPrompt).toMatch(/never (build|base|dramatise)/i)
+  })
+})
+
+// ── Model swap: Claude Sonnet 5.6 first, a cheaper model as the fallback ──
+
+const SONNET = 'anthropic/claude-sonnet-5.6'
+const FALLBACK = 'deepseek/deepseek-v4.1-flash-1214'
+const USAGE = [
+  { prompt_tokens: 1000, completion_tokens: 200 },
+  { prompt_tokens: 2000, completion_tokens: 3000 },
+]
+
+describe('priceFor: list price of the model that answered', () => {
+  it('knows the primary and the fallback model', () => {
+    expect(priceFor(SONNET)).toMatchObject({ input: 2, output: 10 })
+    expect(priceFor(FALLBACK)).toMatchObject({ input: 0.15, output: 0.6 })
+  })
+
+  it('matches a dated version of a known model', () => {
+    expect(priceFor(`${SONNET}-20261221`)).toMatchObject({ input: 2, output: 10 })
+  })
+
+  it('returns null for a model it has no price for', () => {
+    expect(priceFor('some/unknown-model')).toBeNull()
+    expect(priceFor(undefined)).toBeNull()
+  })
+})
+
+describe('/api/generate: model, fallback and cost', () => {
+  beforeEach(() => {
+    process.env.KAHAANI_AI_OPENROUTER_API_KEY = 'test-key-not-real'
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('MODEL-SWAP: asks for Claude Sonnet 5.6 first and names one fallback', async () => {
+    const modelCalls = mockPipelineFetch()
+    await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
+    expect(modelCalls).toHaveLength(2)
+    for (const call of modelCalls) {
+      expect(call.models).toEqual([SONNET, FALLBACK])
+      expect(call.model).toBeUndefined()
+    }
+  })
+
+  it('MODEL-SWAP: sends no temperature, which Claude rejects, and asks for low thinking effort', async () => {
+    const modelCalls = mockPipelineFetch()
+    await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
+    for (const call of modelCalls) {
+      expect(call).not.toHaveProperty('temperature')
+      expect(call.reasoning).toEqual({ effort: 'low' })
+      expect(call.response_format).toEqual({ type: 'json_object' })
+    }
+  })
+
+  it('COST: uses the token counts the API reports and the Sonnet list price', async () => {
+    mockPipelineFetch({ answeredBy: [SONNET, SONNET], usage: USAGE })
+    const { body } = await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
+    const ai = body.cost_analysis.ai
+    // input 3,000 tokens at $2 per million + output 3,200 tokens at $10 per million
+    expect(ai.tokens).toEqual({ input: 3000, output: 3200, total: 6200 })
+    expect(ai.total_usd).toBe(0.038)
+    expect(ai.total_inr).toBe(3.42)
+    expect(ai.is_estimate).toBe(false)
+    expect(ai.model).toBe(SONNET)
+    expect(ai.used_fallback).toBe(false)
+  })
+
+  it('COST: prices each call by the model that answered it', async () => {
+    mockPipelineFetch({ answeredBy: [SONNET, FALLBACK], usage: USAGE })
+    const { body } = await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
+    const ai = body.cost_analysis.ai
+    // research on Sonnet: 1,000 x $2 + 200 x $10 = $0.004
+    // writer on the fallback: 2,000 x $0.15 + 3,000 x $0.60 = $0.0021
+    expect(ai.total_usd).toBe(0.0061)
+    expect(ai.model).toBe(FALLBACK)
+    expect(ai.used_fallback).toBe(true)
+    expect(ai.is_estimate).toBe(false)
+  })
+
+  it('COST: falls back to an estimate when the API reports no token counts', async () => {
+    mockPipelineFetch()
+    const { body } = await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
+    const ai = body.cost_analysis.ai
+    expect(ai.is_estimate).toBe(true)
+    expect(ai.confidence).toBe(85)
+    expect(ai.tokens.total).toBeGreaterThan(0)
+    expect(ai.model).toBe(SONNET)
+  })
+
+  it('COST: shows no confidence badge when the token counts are measured', async () => {
+    mockPipelineFetch({ answeredBy: [SONNET, SONNET], usage: USAGE })
+    const { body } = await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
+    expect(body.cost_analysis.ai.confidence).toBeNull()
+  })
+
+  it('fails cleanly when the model spends its whole budget and returns no text', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    mockPipelineFetch({ emptyWriterReply: true })
+    const { status, body } = await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
+    expect(status).toBe(500)
+    expect(body.error).toBeDefined()
+    expect(body.scripts).toBeUndefined()
   })
 })

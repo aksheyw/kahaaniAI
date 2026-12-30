@@ -9,7 +9,30 @@ const VALID_LANGUAGES = ['en', 'hi', 'hinglish']
 const LLM_CALL_TIMEOUT_MS = 75000
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions'
-const MODEL = 'openai/gpt-4.1'
+
+// OpenRouter tries these in order. If the first returns an error (rate limit,
+// outage, no credit), it moves to the next. The reply names the one that answered.
+const PRIMARY_MODEL = 'anthropic/claude-sonnet-5.6'
+const FALLBACK_MODEL = 'deepseek/deepseek-v4.1-flash-1214'
+const MODELS = [PRIMARY_MODEL, FALLBACK_MODEL]
+
+// List prices in US dollars per million tokens, from the OpenRouter models API
+// on 30 Dec 2026. ponytail: a hand-kept table of two models; read prices from
+// that API at build time if the list grows or a price changes.
+const MODEL_PRICES = {
+  [PRIMARY_MODEL]: { label: 'Claude Sonnet 5.6', input: 2, output: 10 },
+  [FALLBACK_MODEL]: { label: 'DeepSeek V4.1 Flash', input: 0.15, output: 0.6 },
+}
+const USD_TO_INR = 90 // fixed rate used for the rupee figures
+const HUMAN_RATE_INR_PER_SCRIPT = 650
+const SCRIPTS_PER_RUN = 3
+const ESTIMATE_CONFIDENCE = 85
+
+// Claude always thinks before it writes, and that thinking counts toward
+// max_tokens. Low effort keeps a run inside the function's time budget.
+const REASONING_EFFORT = 'low'
+const RESEARCH_MAX_TOKENS = 4000
+const WRITER_MAX_TOKENS = 16000
 
 // Limits on the caller's "topics to skip" list. It goes into the prompt, so an
 // unbounded list would let one request run up a large input bill.
@@ -101,6 +124,83 @@ const FALLBACK_TOPICS = [
   'Traditional Ayurveda meets modern wellness trends',
 ]
 
+/**
+ * The list price of a model, or null when the model is not in the table.
+ * Accepts a dated version of a known model, for example "<id>-20261221".
+ */
+export function priceFor(modelId) {
+  if (typeof modelId !== 'string') return null
+  const known = Object.keys(MODEL_PRICES).find(id => modelId === id || modelId.startsWith(`${id}-`))
+  return known ? MODEL_PRICES[known] : null
+}
+
+// One model call's tokens and cost. Uses the API's own token counts when it
+// sends them, and a guess of 4 characters per token when it does not.
+function costOfCall({ prompt, content, model, usage }) {
+  const knownPrice = priceFor(model)
+  const hasUsage = Number.isFinite(usage?.prompt_tokens) && Number.isFinite(usage?.completion_tokens)
+  const price = knownPrice || MODEL_PRICES[PRIMARY_MODEL]
+  const input = hasUsage ? usage.prompt_tokens : Math.ceil(prompt.length / 4)
+  const output = hasUsage ? usage.completion_tokens : Math.ceil(content.length / 4)
+  return {
+    input,
+    output,
+    usd: (input * price.input + output * price.output) / 1000000,
+    measured: hasUsage && knownPrice !== null,
+    price,
+  }
+}
+
+function describePrices(prices) {
+  return [...new Set(prices)]
+    .map(p => `${p.label} ($${p.input}/M input, $${p.output}/M output tokens)`)
+    .join(' and ')
+}
+
+/**
+ * The cost block of the response: what this run cost, what a freelancer would
+ * charge, and the gap between the two.
+ */
+function buildCostAnalysis(calls) {
+  const costs = calls.map(costOfCall)
+  const inTokens = costs.reduce((sum, c) => sum + c.input, 0)
+  const outTokens = costs.reduce((sum, c) => sum + c.output, 0)
+  const totalUSD = costs.reduce((sum, c) => sum + c.usd, 0)
+  const totalINR = totalUSD * USD_TO_INR
+  const measured = costs.every(c => c.measured)
+  const priceNote = `Priced at the list price of ${describePrices(costs.map(c => c.price))} at ₹${USD_TO_INR}/USD.`
+  const humanTotal = HUMAN_RATE_INR_PER_SCRIPT * SCRIPTS_PER_RUN
+
+  return {
+    ai: {
+      total_usd: Math.round(totalUSD * 10000) / 10000,
+      total_inr: Math.round(totalINR * 100) / 100,
+      per_script_inr: Math.round((totalINR / SCRIPTS_PER_RUN) * 100) / 100,
+      tokens: { input: inTokens, output: outTokens, total: inTokens + outTokens },
+      model: calls[calls.length - 1].model,
+      provider: 'OpenRouter',
+      used_fallback: calls.some(c => priceFor(c.model) !== MODEL_PRICES[PRIMARY_MODEL]),
+      is_estimate: !measured,
+      estimation_method: measured
+        ? 'Token counts are the ones the API reported for this run.'
+        : 'Token count approximated at ~4 characters per token. Actual API usage may vary ±15%.',
+      confidence: measured ? null : ESTIMATE_CONFIDENCE,
+      basis_note: measured
+        ? `Token counts are the ones the API reported for this run. ${priceNote}`
+        : `Token count approximated at ~4 chars/token from measured prompt and response lengths. ${priceNote} Actual cost may vary ±15%.`,
+    },
+    human: {
+      total_inr: humanTotal,
+      per_script_inr: HUMAN_RATE_INR_PER_SCRIPT,
+      basis: 'Indian freelance content marketplace — entry-level rate (Pepper Content, Fiverr India)',
+    },
+    savings: {
+      multiplier: totalINR > 0 ? Math.round(humanTotal / totalINR) + 'x' : 'N/A',
+      saved_inr: Math.round(humanTotal - totalINR),
+    },
+  }
+}
+
 export default async function handler(req, res) {
   // CORS — restrict to same origin in production
   const allowedOrigin = process.env.ALLOWED_ORIGIN || '*'
@@ -191,7 +291,8 @@ Select exactly 3 topics with highest audio content potential for Indian audience
 Respond with this JSON structure:
 {"selected_topics":[{"topic":"Topic title","content_type":"inform or imagine","category":"news|culture|mythology|drama|technology|sports|politics|entertainment|finance|health","angle":"Suggested creative angle","rationale":"Why high potential"}],"research_summary":"2-line summary of trending landscape","topics_analyzed":${news.length + trends.length}}`
 
-    const researchResp = await callLLM(API_KEY, researchPrompt, 0.7, 2000, true)
+    const researchCall = await callLLM(API_KEY, researchPrompt, RESEARCH_MAX_TOKENS)
+    const researchResp = researchCall.content
 
     let research
     try {
@@ -239,7 +340,8 @@ ${SCRIPT_TEXT_RULE}
 Respond with this JSON structure:
 {"scripts":[{"topic":"Topic title","content_type":"inform or imagine","category":"category","title":"Creative compelling title","script":"Full script text...","word_count":950,"estimated_audio_minutes":7.5,"hook":"First 30 words","confidence_score":{"overall":82,"hook_strength":85,"narrative_flow":80,"emotional_engagement":78,"audio_readiness":84},"confidence_rationale":"Brief honest explanation of strengths and weaknesses"}]}`
 
-    const writerResp = await callLLM(API_KEY, writerPrompt, 0.8, 8000, true)
+    const writerCall = await callLLM(API_KEY, writerPrompt, WRITER_MAX_TOKENS)
+    const writerResp = writerCall.content
 
     let scriptData
     try {
@@ -259,16 +361,6 @@ Respond with this JSON structure:
     // Keep only the spoken text, and replace the model's self-reported length
     // with a real count of that text.
     const scripts = (Array.isArray(scriptData.scripts) ? scriptData.scripts : []).map(finaliseScript)
-    // Use actual prompt + response lengths for accurate cost tracking
-    const inTokens = Math.ceil((researchPrompt.length + writerPrompt.length) / 4)
-    const outTokens = Math.ceil(((researchResp.length || 500) + writerResp.length) / 4)
-    const inCost = (inTokens / 1000000) * 2   // GPT-4.1: $2/M input
-    const outCost = (outTokens / 1000000) * 8  // GPT-4.1: $8/M output
-    const totalUSD = inCost + outCost
-    const totalINR = totalUSD * 90             // ₹90/USD (Feb 2026, actual ~₹90.66)
-    const humanPerScript = 650
-    const humanTotal = humanPerScript * 3
-
     const { totalWords, totalMins } = scripts.reduce(
       (acc, s) => ({
         totalWords: acc.totalWords + (s.word_count || 0),
@@ -294,29 +386,10 @@ Respond with this JSON structure:
         total_words: totalWords,
         total_audio_minutes: Math.round(totalMins * 10) / 10,
       },
-      cost_analysis: {
-        ai: {
-          total_usd: Math.round(totalUSD * 10000) / 10000,
-          total_inr: Math.round(totalINR * 100) / 100,
-          per_script_inr: Math.round((totalINR / 3) * 100) / 100,
-          tokens: { input: inTokens, output: outTokens, total: inTokens + outTokens },
-          model: MODEL,
-          provider: 'OpenRouter',
-          is_estimate: true,
-          estimation_method: 'Token count approximated at ~4 characters per token. Actual API usage may vary ±15%.',
-          confidence: 85,
-          confidence_note: 'High confidence — based on official GPT-4.1 pricing ($2/M input, $8/M output) and measured prompt/response lengths. Exchange rate ₹90/USD (Feb 2026). Primary variance from token-to-character ratio estimation.',
-        },
-        human: {
-          total_inr: humanTotal,
-          per_script_inr: humanPerScript,
-          basis: 'Indian freelance content marketplace — entry-level rate (Pepper Content, Fiverr India)',
-        },
-        savings: {
-          multiplier: totalINR > 0 ? Math.round(humanTotal / totalINR) + 'x' : 'N/A',
-          saved_inr: Math.round(humanTotal - totalINR),
-        },
-      },
+      cost_analysis: buildCostAnalysis([
+        { prompt: researchPrompt, ...researchCall },
+        { prompt: writerPrompt, ...writerCall },
+      ]),
     })
   } catch (err) {
     console.error('Kahaani API error:', err.message)
@@ -324,21 +397,18 @@ Respond with this JSON structure:
   }
 }
 
-async function callLLM(apiKey, prompt, temperature, maxTokens, jsonMode = false) {
+// Sends one prompt and returns the reply text, the model that answered and the
+// token counts. Every call asks for a JSON reply.
+async function callLLM(apiKey, prompt, maxTokens) {
   const body = {
-    model: MODEL,
+    models: MODELS,
     messages: [
-      ...(jsonMode
-        ? [{ role: 'system', content: 'You are a helpful assistant. Always respond with valid JSON.' }]
-        : []),
+      { role: 'system', content: 'You are a helpful assistant. Always respond with valid JSON.' },
       { role: 'user', content: prompt },
     ],
-    temperature,
     max_tokens: maxTokens,
-  }
-
-  if (jsonMode) {
-    body.response_format = { type: 'json_object' }
+    reasoning: { effort: REASONING_EFFORT },
+    response_format: { type: 'json_object' },
   }
 
   // Per-call timeout to prevent a single call from consuming the entire function budget
@@ -364,7 +434,12 @@ async function callLLM(apiKey, prompt, temperature, maxTokens, jsonMode = false)
       throw new Error(`OpenRouter API error (${resp.status}): ${errText.substring(0, 200)}`)
     }
     const data = await resp.json()
-    return data.choices[0].message.content
+    const content = data.choices?.[0]?.message?.content
+    if (typeof content !== 'string' || !content.trim()) {
+      // A thinking model can spend its whole token budget before it writes.
+      throw new Error(`Model returned no text (finish_reason: ${data.choices?.[0]?.finish_reason})`)
+    }
+    return { content, model: data.model || PRIMARY_MODEL, usage: data.usage || null }
   } catch (err) {
     clearTimeout(timeout)
     if (err.name === 'AbortError') {

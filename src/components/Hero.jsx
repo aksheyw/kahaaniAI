@@ -103,7 +103,7 @@ export default function Hero({ mode, setMode, language, setLanguage, onGenerate,
         className="mt-10"
       >
         <button
-          onClick={onGenerate}
+          onClick={() => onGenerate()}
           disabled={loading}
           className={`
             relative px-8 py-3.5 sm:px-10 sm:py-4 rounded-2xl text-base sm:text-lg font-bold transition-all duration-500

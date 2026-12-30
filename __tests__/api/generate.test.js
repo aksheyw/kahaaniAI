@@ -6,7 +6,7 @@
 //   - Configuration errors
 
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest'
-import handler from '../../api/generate.js'
+import handler, { measureScript } from '../../api/generate.js'
 import { callHandler } from '../helpers.js'
 
 describe('/api/generate — handshake & validation', () => {
@@ -42,5 +42,95 @@ describe('/api/generate — handshake & validation', () => {
     })
     expect(status).toBe(500)
     expect(body.error).toBeDefined()
+  })
+})
+
+// ── Pipeline tests with the model mocked ──
+// These run the full handler. The two news feeds and both model calls are faked,
+// so no network and no API spend.
+
+const SCRIPT_OF_12_WORDS = 'One two three four five six seven eight nine ten eleven twelve'
+
+function mockPipelineFetch() {
+  const modelCalls = []
+  const research = {
+    selected_topics: [{ topic: 'ISRO mission', content_type: 'inform', category: 'technology', angle: 'a', rationale: 'r' }],
+    research_summary: 'summary',
+    topics_analyzed: 2,
+  }
+  const writer = {
+    scripts: [{
+      topic: 'ISRO mission', content_type: 'inform', category: 'technology', title: 'T',
+      script: SCRIPT_OF_12_WORDS,
+      word_count: 950,               // the model's own claim: wrong on purpose
+      estimated_audio_minutes: 7.5,  // the model's own claim: wrong on purpose
+      hook: 'h', confidence_score: { overall: 80 }, confidence_rationale: 'c',
+    }],
+  }
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, options) => {
+    if (String(url).includes('openrouter.ai')) {
+      const body = JSON.parse(options.body)
+      modelCalls.push(body)
+      const reply = modelCalls.length === 1 ? research : writer
+      return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify(reply) } }] }) }
+    }
+    return { text: async () => '<rss><item><title>ISRO launches a new mission</title></item></rss>' }
+  })
+  return modelCalls
+}
+
+describe('measureScript: real length, not the model\'s claim', () => {
+  it('counts the words in the text', () => {
+    expect(measureScript(SCRIPT_OF_12_WORDS).word_count).toBe(12)
+  })
+
+  it('counts Hindi words split by spaces', () => {
+    expect(measureScript('क्या आप जानते हैं').word_count).toBe(4)
+  })
+
+  it('returns zero for a missing script', () => {
+    expect(measureScript(undefined)).toEqual({ word_count: 0, estimated_audio_minutes: 0 })
+  })
+
+  it('derives audio minutes from the word count at 150 words a minute', () => {
+    const text = Array(300).fill('word').join(' ')
+    expect(measureScript(text).estimated_audio_minutes).toBe(2)
+  })
+})
+
+describe('/api/generate: pipeline with the model mocked', () => {
+  beforeEach(() => {
+    process.env.KAHAANI_AI_OPENROUTER_API_KEY = 'test-key-not-real'
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('BUG-WORDCOUNT: reports the counted words, not the number the model claims', async () => {
+    mockPipelineFetch()
+    const { status, body } = await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
+    expect(status).toBe(200)
+    expect(body.scripts[0].word_count).toBe(12)
+    expect(body.scripts[0].estimated_audio_minutes).toBe(0.1)
+    expect(body.totals.total_words).toBe(12)
+    expect(body.totals.total_audio_minutes).toBe(0.1)
+  })
+
+  it('BUG-TOPICS: tells the Research Agent which topics it must not select', async () => {
+    const modelCalls = mockPipelineFetch()
+    await callHandler(handler, { method: 'POST', body: { mode: 'both', language: 'en' } })
+    const researchPrompt = modelCalls[0].messages.at(-1).content
+    expect(researchPrompt).toContain('TOPICS YOU MUST NOT SELECT')
+    expect(researchPrompt).toMatch(/death/i)
+    expect(researchPrompt).toMatch(/crime/i)
+    expect(researchPrompt).toMatch(/private individual/i)
+  })
+
+  it('BUG-TOPICS: tells the Writer Agent not to dramatise real tragedies', async () => {
+    const modelCalls = mockPipelineFetch()
+    await callHandler(handler, { method: 'POST', body: { mode: 'imagine', language: 'en' } })
+    const writerPrompt = modelCalls[1].messages.at(-1).content
+    expect(writerPrompt).toMatch(/never (build|base|dramatise)/i)
   })
 })

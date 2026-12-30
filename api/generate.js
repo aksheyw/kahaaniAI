@@ -11,6 +11,33 @@ const LLM_CALL_TIMEOUT_MS = 75000
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions'
 const MODEL = 'openai/gpt-4.1'
 
+// Pace used to turn a word count into audio minutes.
+// ponytail: one fixed pace for all three languages. Measure a real narration
+// per language if the minutes figure ever feeds a decision.
+const NARRATION_WORDS_PER_MINUTE = 150
+
+// The feeds carry the day's real news, including tragedies. The Research Agent
+// must not pick those, and the Writer Agent must not dramatise them.
+const TOPIC_SAFETY_RULES = `TOPICS YOU MUST NOT SELECT:
+- A death, killing, suicide, accident, disaster or attack, or the people affected by one
+- A crime, an arrest, a missing person, or a live police or court case
+- A private individual who is named or identifiable in the news
+Skip every headline that falls under these rules, even if it is the top story.
+If fewer than 3 safe headlines remain, choose evergreen Indian themes instead (culture, science, sport, business, history, food, travel).
+For "imagine" topics, the angle must use invented characters and invented events. A fictional story must never retell a real recent event that involved real people.`
+
+const WRITER_SAFETY_RULE = 'Never dramatise a real death, crime or accident, and never invent details about a real private individual. If a topic would need that, write about the wider theme instead.'
+
+/**
+ * Measures a script from its text. The model also reports a word count and a
+ * duration, but it overstates both, so the app counts for itself.
+ */
+export function measureScript(text) {
+  const words = String(text ?? '').trim().split(/\s+/).filter(Boolean).length
+  const minutes = Math.round((words / NARRATION_WORDS_PER_MINUTE) * 10) / 10
+  return { word_count: words, estimated_audio_minutes: minutes }
+}
+
 // Curated fallback topics for when RSS feeds return insufficient results
 const FALLBACK_TOPICS = [
   'Indian Space Research Organisation (ISRO) latest mission updates',
@@ -113,6 +140,8 @@ ${newsStr}
 TRENDING SEARCHES (Google Trends India):
 ${trendsStr}
 ${exclusionBlock}
+${TOPIC_SAFETY_RULES}
+
 Select exactly 3 topics with highest audio content potential for Indian audiences. Consider cultural relevance, emotional resonance, and timeliness.
 
 Respond with this JSON structure:
@@ -157,6 +186,7 @@ For each of the 3 topics, write an audio script following these rules:
 - For "inform" scripts: Make complex topics fascinating and accessible. Use analogies. End with a surprising insight.
 - For "imagine" scripts: Rich characters, emotional arcs, sensory details. Draw from Indian cultural context. End with a twist or emotional payoff.
 - End each script with a memorable closing line
+- ${WRITER_SAFETY_RULE}
 - Rate your confidence in each script honestly
 
 Respond with this JSON structure:
@@ -179,7 +209,8 @@ Respond with this JSON structure:
     }
 
     // ── Step 4: Format response with cost analysis ──
-    const scripts = scriptData.scripts || []
+    // Replace the model's self-reported length with a real count of the text.
+    const scripts = (scriptData.scripts || []).map(s => ({ ...s, ...measureScript(s.script) }))
     // Use actual prompt + response lengths for accurate cost tracking
     const inTokens = Math.ceil((researchPrompt.length + writerPrompt.length) / 4)
     const outTokens = Math.ceil(((researchResp.length || 500) + writerResp.length) / 4)

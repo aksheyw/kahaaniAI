@@ -9,6 +9,13 @@ import { getHistory, addToHistory, getUsedTopics, clearHistory } from './lib/his
 
 const API_URL = import.meta.env.VITE_API_URL || '/api/generate'
 
+// Same links as the README footer.
+const AUTHOR_LINKS = {
+  portfolio: 'https://aksheywalia.in',
+  repo: 'https://github.com/aksheyw/kahaaniAI',
+  linkedin: 'https://www.linkedin.com/in/aksheywalia/',
+}
+
 function friendlyError(raw) {
   if (!raw) return 'Something went wrong. Please try again.'
   if (raw.includes('500') || raw.includes('Internal'))
@@ -67,7 +74,9 @@ export default function App() {
       if (!res.ok) throw new Error(`Server error: ${res.status}`)
       const data = await res.json()
       if (data.status === 'success') {
-        setAllResults(append ? prev => [...prev, data] : [data])
+        // Only an explicit `true` appends. A click handler passes an event object,
+        // which must not count as "append".
+        setAllResults(append === true ? prev => [...prev, data] : [data])
         const entry = addToHistory(data)
         setHistory(prev => [entry, ...prev])
       } else {
@@ -163,7 +172,7 @@ export default function App() {
               <div className="glass rounded-2xl p-8 max-w-lg mx-auto">
                 <p className="text-red-400 mb-4">{error}</p>
                 <button
-                  onClick={generate}
+                  onClick={() => generate()}
                   className="px-6 py-3 rounded-xl bg-[#F5A623] text-black font-semibold hover:bg-[#E8B84B] transition-colors"
                 >
                   Try Again
@@ -226,7 +235,35 @@ export default function App() {
 
         {/* Footer */}
         <footer className="py-12 text-center text-[#888] text-sm border-t border-[rgba(255,255,255,0.05)]">
-          Powered by Kahaani AI
+          <p>
+            Kahaani AI, built by{' '}
+            <a
+              href={AUTHOR_LINKS.portfolio}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-[#FAFAFA] hover:text-[#F5A623] underline underline-offset-4 decoration-[rgba(255,255,255,0.2)] hover:decoration-[#F5A623] transition-colors"
+            >
+              Akshey Walia
+            </a>
+          </p>
+          <p className="mt-3 flex flex-wrap items-center justify-center gap-x-5 gap-y-1">
+            <a
+              href={AUTHOR_LINKS.repo}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-block py-2 hover:text-[#F5A623] transition-colors"
+            >
+              Source on GitHub
+            </a>
+            <a
+              href={AUTHOR_LINKS.linkedin}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-block py-2 hover:text-[#F5A623] transition-colors"
+            >
+              LinkedIn
+            </a>
+          </p>
         </footer>
       </div>
     </div>

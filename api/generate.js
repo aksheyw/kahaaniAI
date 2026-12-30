@@ -5,7 +5,8 @@
 const VALID_MODES = ['inform', 'imagine', 'both']
 const VALID_LANGUAGES = ['en', 'hi', 'hinglish']
 
-// Per-call timeout for LLM requests (75s each, allowing two calls within 180s budget)
+// Per-call timeout for LLM requests. The research call runs first, then the
+// writer calls run side by side, so two 75s windows fit the 180s function budget.
 const LLM_CALL_TIMEOUT_MS = 75000
 
 const OPENROUTER_URL = 'https://openrouter.ai/api/v1/chat/completions'
@@ -32,7 +33,7 @@ const ESTIMATE_CONFIDENCE = 85
 // max_tokens. Low effort keeps a run inside the function's time budget.
 const REASONING_EFFORT = 'low'
 const RESEARCH_MAX_TOKENS = 4000
-const WRITER_MAX_TOKENS = 16000
+const WRITER_MAX_TOKENS = 10000 // one script; Hindi in Devanagari needs the most
 
 // Limits on the caller's "topics to skip" list. It goes into the prompt, so an
 // unbounded list would let one request run up a large input bill.
@@ -123,6 +124,64 @@ const FALLBACK_TOPICS = [
   'Rise of Indian gaming and esports community',
   'Traditional Ayurveda meets modern wellness trends',
 ]
+
+/**
+ * Reads the JSON object in a model reply. Handles a bare object, an object in
+ * a Markdown code fence, and an object with text around it. Returns null when
+ * none of these parses.
+ */
+function parseModelJson(text) {
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)\s*```/)
+  const braced = text.match(/\{[\s\S]*\}/)
+  const candidates = [text, fenced?.[1], braced?.[0]].filter(Boolean)
+  for (const candidate of candidates) {
+    try {
+      return JSON.parse(candidate)
+    } catch {
+      // try the next shape
+    }
+  }
+  return null
+}
+
+// The scripts in one Writer reply. A reply that cannot be read becomes one
+// entry with no text, so the run still returns the scripts that did work.
+function scriptsFromReply(text) {
+  const parsed = parseModelJson(text)
+  if (!parsed) return [{ error: 'Parse failed', raw: text.substring(0, 500) }]
+  return Array.isArray(parsed.scripts) ? parsed.scripts : []
+}
+
+function buildWriterPrompt(topic, language) {
+  const langTextWriter = language === 'hi' ? 'Hindi (use Devanagari script)'
+    : language === 'hinglish' ? 'Hinglish (Hindi words in Roman script mixed naturally with English, like how young Indians text)'
+    : 'English'
+
+  return `You are a world-class audio scriptwriter creating content for Indian audiences. Your scripts are known for magnetic openings, vivid storytelling, and perfect pacing for audio.
+
+LANGUAGE: ${langTextWriter}
+Write the script in this language.
+
+TOPIC TO WRITE:
+${JSON.stringify(topic, null, 2)}
+
+SAFETY RULE: ${WRITER_SAFETY_RULE}
+
+Write one audio script for this topic following these rules:
+- 800-1200 words
+- First 30 words MUST hook the listener instantly (question, bold claim, vivid scene)
+- Conversational, warm tone — like a brilliant friend explaining over chai
+- Short sentences. Varied rhythm. Pauses built in.
+- For an "inform" script: Make complex topics fascinating and accessible. Use analogies. End with a surprising insight.
+- For an "imagine" script: Rich characters, emotional arcs, sensory details. Draw from Indian cultural context. End with a twist or emotional payoff.
+- End the script with a memorable closing line
+- Rate your confidence in the script honestly
+
+${SCRIPT_TEXT_RULE}
+
+Respond with this JSON structure:
+{"scripts":[{"topic":"Topic title","content_type":"inform or imagine","category":"category","title":"Creative compelling title","script":"Full script text...","word_count":950,"estimated_audio_minutes":7.5,"hook":"First 30 words","confidence_score":{"overall":82,"hook_strength":85,"narrative_flow":80,"emotional_engagement":78,"audio_readiness":84},"confidence_rationale":"Brief honest explanation of strengths and weaknesses"}]}`
+}
 
 /**
  * The list price of a model, or null when the model is not in the table.
@@ -294,73 +353,25 @@ Respond with this JSON structure:
     const researchCall = await callLLM(API_KEY, researchPrompt, RESEARCH_MAX_TOKENS)
     const researchResp = researchCall.content
 
-    let research
-    try {
-      research = JSON.parse(researchResp)
-    } catch {
-      // Fallback parsing for non-JSON responses
-      const m = researchResp.match(/```(?:json)?\s*([\s\S]*?)\s*```/)
-      if (m) research = JSON.parse(m[1])
-      else {
-        const om = researchResp.match(/\{[\s\S]*?\}(?=[^}]*$)/)
-        if (om) research = JSON.parse(om[0])
-        else throw new Error('Cannot parse research response')
-      }
-    }
+    const research = parseModelJson(researchResp)
+    if (!research) throw new Error('Cannot parse research response')
 
-    // ── Step 3: Writer Agent — write 3 scripts ──
-    const langTextWriter = language === 'hi' ? 'Hindi (use Devanagari script)'
-      : language === 'hinglish' ? 'Hinglish (Hindi words in Roman script mixed naturally with English, like how young Indians text)'
-      : 'English'
+    const selectedTopics = (Array.isArray(research.selected_topics) ? research.selected_topics : [])
+      .slice(0, SCRIPTS_PER_RUN)
+    if (selectedTopics.length === 0) throw new Error('Research returned no topics')
 
-    const topics = JSON.stringify(research.selected_topics, null, 2)
-
-    const writerPrompt = `You are a world-class audio scriptwriter creating content for Indian audiences. Your scripts are known for magnetic openings, vivid storytelling, and perfect pacing for audio.
-
-LANGUAGE: ${langTextWriter}
-Write ALL scripts in this language.
-
-TOPICS TO WRITE:
-${topics}
-
-SAFETY RULE: ${WRITER_SAFETY_RULE}
-
-For each of the 3 topics, write an audio script following these rules:
-- 800-1200 words per script
-- First 30 words MUST hook the listener instantly (question, bold claim, vivid scene)
-- Conversational, warm tone — like a brilliant friend explaining over chai
-- Short sentences. Varied rhythm. Pauses built in.
-- For "inform" scripts: Make complex topics fascinating and accessible. Use analogies. End with a surprising insight.
-- For "imagine" scripts: Rich characters, emotional arcs, sensory details. Draw from Indian cultural context. End with a twist or emotional payoff.
-- End each script with a memorable closing line
-- Rate your confidence in each script honestly
-
-${SCRIPT_TEXT_RULE}
-
-Respond with this JSON structure:
-{"scripts":[{"topic":"Topic title","content_type":"inform or imagine","category":"category","title":"Creative compelling title","script":"Full script text...","word_count":950,"estimated_audio_minutes":7.5,"hook":"First 30 words","confidence_score":{"overall":82,"hook_strength":85,"narrative_flow":80,"emotional_engagement":78,"audio_readiness":84},"confidence_rationale":"Brief honest explanation of strengths and weaknesses"}]}`
-
-    const writerCall = await callLLM(API_KEY, writerPrompt, WRITER_MAX_TOKENS)
-    const writerResp = writerCall.content
-
-    let scriptData
-    try {
-      scriptData = JSON.parse(writerResp)
-    } catch {
-      // Fallback parsing for non-JSON responses
-      const m = writerResp.match(/```(?:json)?\s*([\s\S]*?)\s*```/)
-      if (m) scriptData = JSON.parse(m[1])
-      else {
-        const om = writerResp.match(/\{[\s\S]*?\}(?=[^}]*$)/)
-        if (om) scriptData = JSON.parse(om[0])
-        else scriptData = { scripts: [{ error: 'Parse failed', raw: writerResp.substring(0, 500) }] }
-      }
-    }
+    // ── Step 3: Writer Agent — one call per topic, all at the same time ──
+    // One long call for all three scripts took about a minute. Three short
+    // calls side by side finish in the time of the slowest one.
+    const writerPrompts = selectedTopics.map(topic => buildWriterPrompt(topic, language))
+    const writerCalls = await Promise.all(
+      writerPrompts.map(prompt => callLLM(API_KEY, prompt, WRITER_MAX_TOKENS))
+    )
 
     // ── Step 4: Format response with cost analysis ──
     // Keep only the spoken text, and replace the model's self-reported length
     // with a real count of that text.
-    const scripts = (Array.isArray(scriptData.scripts) ? scriptData.scripts : []).map(finaliseScript)
+    const scripts = writerCalls.flatMap(call => scriptsFromReply(call.content)).map(finaliseScript)
     const { totalWords, totalMins } = scripts.reduce(
       (acc, s) => ({
         totalWords: acc.totalWords + (s.word_count || 0),
@@ -388,7 +399,7 @@ Respond with this JSON structure:
       },
       cost_analysis: buildCostAnalysis([
         { prompt: researchPrompt, ...researchCall },
-        { prompt: writerPrompt, ...writerCall },
+        ...writerCalls.map((call, i) => ({ prompt: writerPrompts[i], ...call })),
       ]),
     })
   } catch (err) {

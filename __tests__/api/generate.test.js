@@ -51,10 +51,10 @@ describe('/api/generate — handshake & validation', () => {
 
 const SCRIPT_OF_12_WORDS = 'One two three four five six seven eight nine ten eleven twelve'
 
-function mockPipelineFetch({ script = SCRIPT_OF_12_WORDS, extraScripts = [], answeredBy, usage, emptyWriterReply = false } = {}) {
+function mockPipelineFetch({ script = SCRIPT_OF_12_WORDS, extraScripts = [], answeredBy, usage, emptyWriterReply = false, topics = ['ISRO mission'] } = {}) {
   const modelCalls = []
   const research = {
-    selected_topics: [{ topic: 'ISRO mission', content_type: 'inform', category: 'technology', angle: 'a', rationale: 'r' }],
+    selected_topics: topics.map(topic => ({ topic, content_type: 'inform', category: 'technology', angle: 'a', rationale: 'r' })),
     research_summary: 'summary',
     topics_analyzed: 2,
   }
@@ -72,7 +72,11 @@ function mockPipelineFetch({ script = SCRIPT_OF_12_WORDS, extraScripts = [], ans
       const body = JSON.parse(options.body)
       modelCalls.push(body)
       const isResearch = modelCalls.length === 1
-      const reply = isResearch ? research : writer
+      // A writer call is for one topic. The fake reply names the topic it was asked for.
+      const prompt = body.messages[body.messages.length - 1].content
+      const askedTopic = topics.find(topic => prompt.includes(`"${topic}"`)) || topics[0]
+      const writerReply = { scripts: writer.scripts.map((s, i) => (i === 0 ? { ...s, topic: askedTopic } : s)) }
+      const reply = isResearch ? research : writerReply
       const content = !isResearch && emptyWriterReply ? '' : JSON.stringify(reply)
       return {
         ok: true,
@@ -292,6 +296,48 @@ describe('/api/generate: model, fallback and cost', () => {
     mockPipelineFetch({ answeredBy: [SONNET, SONNET], usage: USAGE })
     const { body } = await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
     expect(body.cost_analysis.ai.confidence).toBeNull()
+  })
+
+  it('PARALLEL: writes each topic in its own call and keeps the topic order', async () => {
+    const topics = ['Topic Alpha', 'Topic Bravo', 'Topic Charlie']
+    const modelCalls = mockPipelineFetch({ topics })
+    const { body } = await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
+    expect(modelCalls).toHaveLength(4)
+    const writerPrompts = modelCalls.slice(1).map(call => call.messages[call.messages.length - 1].content)
+    topics.forEach((topic, i) => {
+      expect(writerPrompts[i]).toContain(topic)
+      const others = topics.filter(t => t !== topic)
+      others.forEach(other => expect(writerPrompts[i]).not.toContain(other))
+    })
+    expect(body.scripts.map(s => s.topic)).toEqual(topics)
+    expect(body.totals.scripts_generated).toBe(3)
+  })
+
+  it('PARALLEL: adds up the tokens of every call', async () => {
+    const one = { prompt_tokens: 100, completion_tokens: 1000 }
+    mockPipelineFetch({
+      topics: ['Topic Alpha', 'Topic Bravo', 'Topic Charlie'],
+      answeredBy: [SONNET, SONNET],
+      usage: [one, one],
+    })
+    const { body } = await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
+    expect(body.cost_analysis.ai.tokens).toEqual({ input: 400, output: 4000, total: 4400 })
+  })
+
+  it('PARALLEL: writes at most three scripts when research returns more topics', async () => {
+    const modelCalls = mockPipelineFetch({ topics: ['T-one', 'T-two', 'T-three', 'T-four'] })
+    const { body } = await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
+    expect(modelCalls).toHaveLength(4)
+    expect(body.scripts).toHaveLength(3)
+  })
+
+  it('fails cleanly when research returns no topics', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const modelCalls = mockPipelineFetch({ topics: [] })
+    const { status, body } = await callHandler(handler, { method: 'POST', body: { mode: 'inform', language: 'en' } })
+    expect(status).toBe(500)
+    expect(body.error).toBeDefined()
+    expect(modelCalls).toHaveLength(1)
   })
 
   it('fails cleanly when the model spends its whole budget and returns no text', async () => {

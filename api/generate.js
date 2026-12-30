@@ -351,7 +351,7 @@ async function callLLM(apiKey, prompt, temperature, maxTokens, jsonMode = false)
   } catch (err) {
     clearTimeout(timeout)
     if (err.name === 'AbortError') {
-      throw new Error('LLM call timed out after 75 seconds')
+      throw new Error('LLM call timed out after 75 seconds', { cause: err })
     }
     throw err
   }

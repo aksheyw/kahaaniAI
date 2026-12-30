@@ -11,7 +11,7 @@ const API_URL = import.meta.env.VITE_API_URL || '/api/generate'
 
 // Same links as the README footer.
 const AUTHOR_LINKS = {
-  portfolio: 'https://aksheywalia.in',
+  portfolio: 'https://www.aksheywalia.com',
   repo: 'https://github.com/aksheyw/kahaaniAI',
   linkedin: 'https://www.linkedin.com/in/aksheywalia/',
 }

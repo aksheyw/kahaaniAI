@@ -196,7 +196,7 @@ kahaaniAI/
 
 <div align="center">
 
-**Built by [Akshey Walia](https://www.linkedin.com/in/aksheywalia/)** · [LinkedIn](https://www.linkedin.com/in/aksheywalia/) · [aksheywalia.in](https://aksheywalia.in)
+**Built by [Akshey Walia](https://www.linkedin.com/in/aksheywalia/)** · [LinkedIn](https://www.linkedin.com/in/aksheywalia/) · [aksheywalia.com](https://www.aksheywalia.com)
 
 *Senior Product Leader · Consumer Platforms at 250M+ Device Scale · AI Product Building · 0-to-1*
 

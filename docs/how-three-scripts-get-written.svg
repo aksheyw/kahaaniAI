@@ -61,7 +61,7 @@
   <text x="825" y="178" text-anchor="middle" font-size="11.5" fill="#5B6169">engagement and audio readiness</text>
 
   <rect x="710" y="220" width="230" height="74" rx="10" fill="#FFFFFF" stroke="#0E9384"/>
-  <text x="825" y="246" text-anchor="middle" font-size="15" font-weight="700" fill="#1B2A4A">A cost estimate</text>
-  <text x="825" y="266" text-anchor="middle" font-size="11.5" fill="#5B6169">estimated AI cost vs a freelancer</text>
+  <text x="825" y="246" text-anchor="middle" font-size="15" font-weight="700" fill="#1B2A4A">A cost comparison</text>
+  <text x="825" y="266" text-anchor="middle" font-size="11.5" fill="#5B6169">measured AI cost vs a freelancer</text>
   <text x="825" y="282" text-anchor="middle" font-size="11.5" fill="#5B6169">at ₹650 a script</text>
 </svg>

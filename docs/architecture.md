@@ -39,14 +39,15 @@ A deeper look at how Kahaani AI is built, for engineering reviewers.
                  ▼
        ┌────────────────────┐
        │ Research Agent     │
-       │ GPT-4.1 · JSON mode│ ← 75s timeout
+       │ Sonnet 5.6 · JSON  │ ← 75s timeout
        │ Picks 3 topics     │
        └────────────────────┘
                  │
                  ▼
        ┌────────────────────┐
        │ Writer + Scorer    │
-       │ GPT-4.1 · JSON mode│ ← 75s timeout
+       │ Sonnet 5.6 · JSON  │ ← 75s timeout
+       │ 3 calls in parallel│
        │ 3 × 800-1200 words │
        └────────────────────┘
                  │
@@ -75,7 +76,7 @@ The frontend's staged loading animation mirrors this split — users see "Scanni
 
 ## Why JSON mode?
 
-OpenAI's `response_format: { type: 'json_object' }` guarantees the model returns valid JSON. The previous regex fallback (`raw.match(/```json\n([\s\S]*?)\n```/)`) handled markdown-fenced responses, but breaks on edge cases (nested code blocks, unfinished fences, models that ignore the system prompt).
+`response_format: { type: 'json_object' }` asks the model to return valid JSON. The previous regex fallback (`raw.match(/```json\n([\s\S]*?)\n```/)`) handled markdown-fenced responses, but breaks on edge cases (nested code blocks, unfinished fences, models that ignore the system prompt).
 
 JSON mode requires:
 - A system message that mentions "JSON" (silently required by the API).
@@ -103,10 +104,12 @@ This means the demo never silently degrades to "couldn't find topics" — recrui
 
 Vercel Pro caps function duration at 300s. We set `maxDuration: 180` in `vercel.json` to balance cost vs reliability. Within that 180s budget:
 
-- Research call: ~10–20s
-- Writer call: ~60–120s (8000 max_tokens)
+- Research call: about 10s
+- Writer calls: three in parallel, about 25–30s in all (10,000 max_tokens each)
 
-A single slow OpenAI call could consume the entire budget. So each call has its own 75s `AbortController`:
+Measured on 30 Dec 2026 with Claude Sonnet 5.6: a full run took 32 to 40 seconds. One call for all three scripts took 57 seconds, which is why the Writer step is split.
+
+A single slow model call could consume the entire budget. So each call has its own 75s `AbortController`:
 
 ```js
 const controller = new AbortController()
@@ -121,17 +124,26 @@ If a call times out, the user gets a friendly retry prompt — not a 504 from Ve
 The cost analysis surface in the UI is a real calculation, not a stub:
 
 ```js
-const inTokens  = Math.ceil((researchPrompt.length + writerPrompt.length) / 4)
-const outTokens = Math.ceil((researchResp.length + writerResp.length) / 4)
-const inCost    = (inTokens  / 1_000_000) * 2  // GPT-4.1 input pricing
-const outCost   = (outTokens / 1_000_000) * 8  // GPT-4.1 output pricing
-const totalUSD  = inCost + outCost
-const totalINR  = totalUSD * 90                // ~Feb 2026 rate
+// For each model call: the API's own token counts, priced by the model that answered
+const price = priceFor(call.model)   // Claude Sonnet 5.6: $2 input, $10 output per million tokens
+const usd   = (usage.prompt_tokens * price.input + usage.completion_tokens * price.output) / 1_000_000
+// Then: totalINR = (sum of usd over the four calls) * 90
 ```
 
-The 4-character-per-token approximation has a ±15% variance from actual `usage` tokens. The UI surfaces this with an "85% confidence" badge — honest framing trumps impressive but inaccurate numbers.
+The token counts include the model's thinking, which a character count of the reply would miss.
 
-Human cost basis: Indian freelance content marketplace entry-level rate (Pepper Content, Fiverr India). For *premium* Indian audio scriptwriting, real rates are ₹1,500–5,000 per script — meaning the 920× savings number is conservative.
+If the API sends no token counts, the app falls back to 4 characters per token. That approximation has a ±15% variance, and the UI then shows an "85% confidence" badge — honest framing trumps impressive but inaccurate numbers.
+
+## Model order and fallback
+
+`MODEL_CHAIN` in `api/generate.js` lists the models in the order the app tries them: Claude Sonnet 5.6, then DeepSeek V4.1 Flash.
+
+- If a model returns an error or no text, the same prompt goes to the next model.
+- Each model has its own thinking setting. Claude cannot turn thinking off, so it runs at low effort. DeepSeek runs with thinking off: at low effort it spent about 6,000 tokens per script on thinking and ran out of room.
+- After a timeout the app does not try the next model. The call has already used its 75 seconds.
+- The cost block names the model that answered and sets `used_fallback`.
+
+Human cost basis: Indian freelance content marketplace entry-level rate (Pepper Content, Fiverr India). For *premium* Indian audio scriptwriting, real rates are ₹1,500–5,000 per script — meaning the savings number is conservative.
 
 ## Topic deduplication
 
@@ -186,7 +198,7 @@ package.json        React 18 + Vite + Tailwind + Framer Motion + Lucide
 
 Honest list of follow-ups, sized roughly:
 
-- **Streaming responses** (medium): use OpenAI's stream API and `Server-Sent Events` to ship script tokens to the browser as they generate. Cuts perceived latency by ~80%.
+- **Streaming responses** (medium): use the streaming API and `Server-Sent Events` to ship script tokens to the browser as they generate. Cuts perceived latency by ~80%.
 - **TTS pipeline** (medium): pipe scripts to ElevenLabs or Sarvam Bulbul for actual audio generation. Add a play button on each script card.
 - **Quality scoring eval** (large): set up a labeled dataset of ~50 generated scripts with human ratings, then track confidence-score-vs-human-rating correlation across model upgrades.
 - **Topic clustering** (small): instead of exact-match dedup, embed prior topics and reject anything within 0.85 cosine similarity. Lets the model produce different-angle takes on the same broad topic.
